@@ -79,6 +79,16 @@
 - (void)setSafeAreaInsetsLandscapeLeft:(UIEdgeInsets)i;
 - (void)setSafeAreaInsetsLandscapeRight:(UIEdgeInsets)i;
 - (void)setPersistenceIdentifier:(NSString *)p;
+- (void)setSystemProvidesVerticalBars:(BOOL)b;
+- (void)setBarPositionResolver:(id)r;
+- (void)setBarSizeClassResolver:(id)r;
+@end
+@interface NSObject (SRVerticalBarResolvers)
+- (instancetype)initWithPreferredBarPositionForPortrait:(long long)p landscape:(long long)l;
+- (instancetype)initWithRotatingPreferredVerticalBarPositionForPortraitAndLandscapeLeft:(long long)p;
+- (instancetype)initWithConstantBarSizeClass:(long long)sc;
+- (instancetype)initWithBarSizeClassForPortraitTop:(long long)pt portraitLeft:(long long)pl portraitBottom:(long long)pb portraitRight:(long long)pr
+                                      landscapeTop:(long long)lt landscapeLeft:(long long)ll landscapeBottom:(long long)lb landscapeRight:(long long)lr;
 @end
 // UISApplicationSupportDisplayEdgeInfo (what SpringBoard tells apps about the display's edges) and its insets
 @interface NSObject (SRDisplayEdgeInfo)
@@ -256,7 +266,8 @@ static void SRReportLayers(void) {
   return nil;
 }
 - (id)remoteProcess {
-  return nil;
+  Class PH = NSClassFromString(@"BSProcessHandle");
+  return [PH respondsToSelector:@selector(processHandle)] ? ((id (*)(id, SEL))objc_msgSend)(PH, @selector(processHandle)) : nil;
 }
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s {
   NSMethodSignature *m = [super methodSignatureForSelector:s];
@@ -348,6 +359,44 @@ static void SRApplySettings(id<SRMutableSceneSettings> s, CGFloat w, CGFloat h, 
     [s setSafeAreaInsetsLandscapeLeft:lInsets];
     [s setSafeAreaInsetsLandscapeRight:lInsets];
     [s setPersistenceIdentifier:gSceneID];
+    // iPhone Duo (foldable) vertical side tab bar: SpringBoard's SBSceneBarPositionResolverUtility sets
+    // systemProvidesVerticalBars + barPositionResolver + barSizeClassResolver on FBSSceneSettings (iOS 27+).
+    if (gHasInner && [(id)s respondsToSelector:@selector(setSystemProvidesVerticalBars:)]) {
+      [s setSystemProvidesVerticalBars:YES];
+      Class PosC = NSClassFromString(@"_UISceneBarPositionResolver");
+      if (PosC && [(id)s respondsToSelector:@selector(setBarPositionResolver:)]) {
+        id pr = nil;
+        if (gPosture) {
+          if ([PosC instancesRespondToSelector:@selector(initWithPreferredBarPositionForPortrait:landscape:)]) {
+            pr = [[PosC alloc] initWithPreferredBarPositionForPortrait:1 landscape:3];
+          }
+        } else {
+          if ([PosC instancesRespondToSelector:@selector(initWithRotatingPreferredVerticalBarPositionForPortraitAndLandscapeLeft:)]) {
+            pr = [[PosC alloc] initWithRotatingPreferredVerticalBarPositionForPortraitAndLandscapeLeft:3];
+          }
+        }
+        if (pr) {
+          [s setBarPositionResolver:pr];
+        }
+      }
+      Class ScC = NSClassFromString(@"_UISceneBarSizeClassResolver");
+      if (ScC && [(id)s respondsToSelector:@selector(setBarSizeClassResolver:)]) {
+        id sr = nil;
+        if (gPosture) {
+          if ([ScC instancesRespondToSelector:@selector(initWithConstantBarSizeClass:)]) {
+            sr = [[ScC alloc] initWithConstantBarSizeClass:2];
+          }
+        } else {
+          if ([ScC instancesRespondToSelector:@selector(initWithBarSizeClassForPortraitTop:portraitLeft:portraitBottom:portraitRight:landscapeTop:landscapeLeft:landscapeBottom:landscapeRight:)]) {
+            sr = [[ScC alloc] initWithBarSizeClassForPortraitTop:2 portraitLeft:2 portraitBottom:2 portraitRight:2
+                                                    landscapeTop:1 landscapeLeft:1 landscapeBottom:1 landscapeRight:1];
+          }
+        }
+        if (sr) {
+          [s setBarSizeClassResolver:sr];
+        }
+      }
+    }
   }
 }
 
@@ -384,6 +433,17 @@ static void SRCreateScene(void) {
   LOG("createScene %s %gx%g@%g display=%s", gSceneID.UTF8String, gW, gH, gScale, dc ? "main" : "nil");
   [gScenesClient createSceneWithIdentity:identity parameters:params transitionContext:tc completion:^(id err) {
     LOG("createScene completion err=%s", [[err description] UTF8String]);
+    id scene = [gScenesClient sceneWithIdentity:identity];
+    // Install the specification's default FBSSceneExtensions (e.g. _UISceneGeometryExtension ->
+    // _UISceneBarPositionClientComponent, which drives iPhone Duo's vertical side tab bar traits).
+    if (scene && [spec respondsToSelector:@selector(defaultExtensions)] && [scene respondsToSelector:@selector(addLocalExtensions:)]) {
+      NSArray *exts = ((id (*)(id, SEL))objc_msgSend)(spec, @selector(defaultExtensions));
+      if (exts.count) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          ((void (*)(id, SEL, id))objc_msgSend)(scene, @selector(addLocalExtensions:), exts);
+        });
+      }
+    }
   }];
 }
 
