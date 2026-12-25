@@ -25,6 +25,13 @@ extern SRPlatform const SRPlatformWatchOS;   // "watchOS"
 @property (readonly) NSString *modelIdentifier, *productClass, *minRuntimeVersion;   // "iPhone18,1", "V53", "26.0"
 @property (readonly) NSUInteger screenWidth, screenHeight;   // main screen, pixels (portrait)
 @property (readonly) double screenScale, screenPitch, cornerRadius;
+@property (readonly) double cornerRadiusUL, cornerRadiusUR, cornerRadiusLR, cornerRadiusLL;
+// Foldable devices (e.g. iPhone Duo): second integrated display ("LCD-1" / surfaceType 2)
+@property (readonly) BOOL hasInnerScreen;
+@property (readonly) NSUInteger innerScreenWidth, innerScreenHeight;
+@property (readonly) double innerScreenScale, innerScreenPitch;
+@property (readonly) NSInteger innerNativeOrientation;   // degrees from capabilities.plist (e.g. 270 -> landscapeRight)
+@property (readonly) double innerCornerRadiusUL, innerCornerRadiusUR, innerCornerRadiusLR, innerCornerRadiusLL;
 + (instancetype)deviceTypeAtPath:(NSString *)bundlePath;   // nil if it isn't a device type SimRun can use
 // SIMULATOR_CAPABILITIES, SIMULATOR_MODEL_IDENTIFIER, SIMULATOR_PRODUCT_CLASS, SIMULATOR_MAINSCREEN_* and the device
 // type's own environment (profile.plist).

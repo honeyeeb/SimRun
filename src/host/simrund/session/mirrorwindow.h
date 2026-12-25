@@ -4,10 +4,15 @@
 #pragma once
 #import <Cocoa/Cocoa.h>
 
+typedef struct {
+  CGFloat tl, tr, br, bl;
+} SRCornerRadii;
+
 @interface SRMirrorWindow : NSWindow
 // `screenView` shows the device screen; `cornerRadius` is the device's screen corner radius in points.
 - (instancetype)initWithScreenView:(NSView *)screenView size:(NSSize)size cornerRadius:(CGFloat)cornerRadius;
 @property (nonatomic) NSSize screenSize;               // device screen size in points (keeps the screen's top-left and scale)
+@property (nonatomic) SRCornerRadii cornerRadii;       // per-corner screen radii in points (at 1:1)
 @property (readonly) NSRect screenFrame;               // the (scaled) device screen in screen coordinates
 - (void)setScreenTopLeft:(NSPoint)topLeft;             // positions the (collapsed) window
 @property (nonatomic, readonly, getter=isExpanded) BOOL expanded;

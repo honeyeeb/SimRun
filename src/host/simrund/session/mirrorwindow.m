@@ -147,11 +147,11 @@ static BOOL SpringStep(SRSpring *s, CGFloat dt) {   // returns YES while moving
 @end
 
 // Phone screen hairline, shown with the chrome.
-@interface SRHairline : NSView @property CGFloat radius;
+@interface SRHairline : NSView @property SRCornerRadii radii;
 @end
 @implementation SRHairline
 - (void)drawRect:(NSRect)r {
-  CGPathRef p = CreateContinuousRect(NSInsetRect(self.bounds, 0.5, 0.5), _radius, _radius, _radius, _radius, NSHeight(self.bounds));
+  CGPathRef p = CreateContinuousRect(NSInsetRect(self.bounds, 0.5, 0.5), _radii.tl, _radii.tr, _radii.br, _radii.bl, NSHeight(self.bounds));
   CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
   CGContextAddPath(ctx, p);
   CGContextSetStrokeColorWithColor(ctx, NSColor.quaternaryLabelColor.CGColor);
@@ -226,7 +226,8 @@ typedef NS_ENUM(NSInteger, SRResizeAxis) { SRResizeAxisNone, SRResizeAxisWidth, 
   SRTrafficLights *_lights;
   NSView *_screen;
   NSSize _size;            // device screen size (points)
-  CGFloat _radius;         // device screen corner radius c, at 1:1 (scales with the screen)
+  SRCornerRadii _radii;    // device screen per-corner radii, at 1:1 (scales with the screen)
+  CAShapeLayer *_screenMask;
   SRSpring _shape, _stripAlpha;
   SRHover _hover;
   SRResizeAxis _resizeAxis;   // what drives the size during this live resize
@@ -242,7 +243,7 @@ typedef NS_ENUM(NSInteger, SRResizeAxis) { SRResizeAxisNone, SRResizeAxisWidth, 
     return nil;
   }
   _size = size;
-  _radius = cornerRadius;
+  _radii = (SRCornerRadii){ cornerRadius, cornerRadius, cornerRadius, cornerRadius };
   self.titlebarAppearsTransparent = YES;
   self.titleVisibility = NSWindowTitleHidden;
   self.opaque = NO;
@@ -263,11 +264,11 @@ typedef NS_ENUM(NSInteger, SRResizeAxis) { SRResizeAxisNone, SRResizeAxisWidth, 
   _material.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   _screen = screenView;
   _screen.wantsLayer = YES;
-  _screen.layer.cornerRadius = _radius;
+  _screen.layer.cornerRadius = cornerRadius;
   _screen.layer.cornerCurve = kCACornerCurveContinuous;
   _screen.layer.masksToBounds = YES;
   _hairline = [[SRHairline alloc] initWithFrame:NSZeroRect];
-  _hairline.radius = _radius;
+  _hairline.radii = _radii;
   _strip = [[SRDragView alloc] initWithFrame:NSZeroRect];
   _lights = [[SRTrafficLights alloc] initWithStyleMask:style];
   [_strip addSubview:_lights];
@@ -324,15 +325,34 @@ static NSSize FrameSize(NSSize screen, CGFloat scale) {
 - (NSSize)screenSize {
   return _size;
 }
-- (void)setScreenSize:(NSSize)size {   // keeps the current scale
+- (SRCornerRadii)cornerRadii {
+  return _radii;
+}
+- (void)setCornerRadii:(SRCornerRadii)radii {
+  _radii = radii;
+  [self layoutViews];
+  [self applyState];
+}
+- (void)setScreenSize:(NSSize)size {   // keeps the current scale (clamped to fit the screen)
   if (NSEqualSizes(size, _size)) {
     return;
   }
   CGFloat scale = self.scale;
   NSPoint topLeft = NSMakePoint(NSMinX(self.frame), NSMaxY(self.frame));   // keep the screen's top-left
   _size = size;
+  NSScreen *screen = self.screen ?: NSScreen.mainScreen;
+  if (screen) {
+    CGFloat lo = kMinScreenWidth / _size.width, hi = MAX(lo, [self maxScaleIn:screen.visibleFrame]);
+    scale = MAX(lo, MIN(hi, scale));
+  }
   NSSize fs = FrameSize(size, scale);
-  [self setFrame:NSMakeRect(topLeft.x, topLeft.y - fs.height, fs.width, fs.height) display:YES];
+  CGFloat x = topLeft.x, top = topLeft.y;
+  if (screen) {
+    NSRect vf = screen.visibleFrame;
+    x = MAX(NSMinX(vf), MIN(x, NSMaxX(vf) - fs.width));
+    top = MIN(NSMaxY(vf), MAX(top, NSMinY(vf) + fs.height));
+  }
+  [self setFrame:NSMakeRect(x, top - fs.height, fs.width, fs.height) display:YES];
   [self layoutViews];
   [self applyState];
 }
@@ -375,21 +395,40 @@ static NSSize FrameSize(NSSize screen, CGFloat scale) {
 
 - (void)layoutViews {
   NSRect b = _root.bounds;
-  CGFloat radius = self.screenRadius;
+  SRCornerRadii r = self.scaledRadii;
   _screen.frame = NSMakeRect(kMargin, kMargin, NSWidth(b) - 2 * kMargin, NSHeight(b) - kStrip - kMargin);
-  _screen.layer.cornerRadius = radius;
-  _hairline.frame = _screen.frame;
-  if (_hairline.radius != radius) {
-    _hairline.radius = radius;
-    _hairline.needsDisplay = YES;
+  BOOL uniform = fabs(r.tl - r.tr) < 0.01 && fabs(r.tl - r.br) < 0.01 && fabs(r.tl - r.bl) < 0.01;
+  if (uniform) {
+    _screen.layer.mask = nil;
+    _screen.layer.cornerRadius = r.tl;
+    _screen.layer.masksToBounds = YES;
+  } else {
+    _screen.layer.cornerRadius = 0;
+    if (!_screenMask) {
+      _screenMask = [CAShapeLayer layer];
+    }
+    NSRect sb = _screen.bounds;
+    // _screen is flipped (isFlipped == YES), so pass flipH = 0? No, CreateContinuousRect maps y -> flipH - y.
+    // For a layer whose geometryFlipped == YES, y=0 is top; invert by swapping top/bottom or building unflipped:
+    // Actually CAShapeLayer in a geometryFlipped layer uses top-down y, so build with y-down directly:
+    CGPathRef p = _screen.layer.geometryFlipped
+                ? CreateContinuousRect(sb, r.bl, r.br, r.tr, r.tl, NSHeight(sb))
+                : CreateContinuousRect(sb, r.tl, r.tr, r.br, r.bl, NSHeight(sb));
+    _screenMask.path = p;
+    CGPathRelease(p);
+    _screen.layer.mask = _screenMask;
   }
+  _hairline.frame = _screen.frame;
+  _hairline.radii = r;
+  _hairline.needsDisplay = YES;
   NSSize ls = _lights.frame.size;
   [_lights setFrameOrigin:NSMakePoint(kLightsInset, (kStrip - ls.height) / 2)];
   [_strip setFrameSize:NSMakeSize(NSWidth(_root.bounds), kStrip)];
 }
 
-- (CGFloat)screenRadius {
-  return _radius * (NSWidth(_root.bounds) - 2 * kMargin) / _size.width;
+- (SRCornerRadii)scaledRadii {
+  CGFloat s = (NSWidth(_root.bounds) - 2 * kMargin) / _size.width;
+  return (SRCornerRadii){ _radii.tl * s, _radii.tr * s, _radii.br * s, _radii.bl * s };
 }
 
 static CGFloat Lerp(CGFloat a, CGFloat b, CGFloat t) {
@@ -402,9 +441,11 @@ static CGFloat Lerp(CGFloat a, CGFloat b, CGFloat t) {
   NSRect b = _root.bounds;
   // insets (top, sides, bottom) and radii interpolate between "just the screen" and "the whole frame"
   CGFloat top = Lerp(kStrip, 0, p), side = Lerp(kMargin, 0, p);
-  CGFloat r = self.screenRadius, rTop = Lerp(r, kTopRadius, p), rBottom = Lerp(r, r + kMargin, p);
+  SRCornerRadii r = self.scaledRadii;
+  CGFloat rTL = Lerp(r.tl, kTopRadius, p), rTR = Lerp(r.tr, kTopRadius, p);
+  CGFloat rBR = Lerp(r.br, r.br + kMargin, p), rBL = Lerp(r.bl, r.bl + kMargin, p);
   CGRect shape = CGRectMake(side, top, NSWidth(b) - 2 * side, NSHeight(b) - top - side);   // top-left origin
-  CGPathRef path = CreateContinuousRect(shape, rTop, rTop, rBottom, rBottom, NSHeight(b));
+  CGPathRef path = CreateContinuousRect(shape, rTL, rTR, rBR, rBL, NSHeight(b));
   if ([self respondsToSelector:@selector(_setCornerPath:)]) {
     [self _setCornerPath:path];
   }

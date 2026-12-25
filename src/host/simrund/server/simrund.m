@@ -118,7 +118,7 @@ static BOOL SameProfile(NSString *a, NSString *b) {
   NSTimer *_idleTimer;
   SRLauncher *_launcher;
   SRPairing *_pairing;   // SimRun's iPhone and Apple Watch
-  NSMenuItem *_quitServerItem, *_quitAppItem;   // ⌘Q quits the app whose window is key, else SimRun
+  NSMenuItem *_quitServerItem, *_quitAppItem, *_foldAppItem;   // ⌘Q quits the app whose window is key, else SimRun
   SRPasteboardHost *_pasteboard;
   mach_port_t _pasteboardPort;
   SRDocumentPickerHost *_docPicker;
@@ -331,6 +331,18 @@ static BOOL SameProfile(NSString *a, NSString *b) {
   NSMenuItem *layers = [appCmds addItemWithTitle:@"Show Layers" action:@selector(showFrontAppLayers:) keyEquivalent:@"i"];   // ⌥⌘I
   layers.target = self;
   layers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+  [appCmds addItem:NSMenuItem.separatorItem];
+  unichar leftArrow = NSLeftArrowFunctionKey, rightArrow = NSRightArrowFunctionKey;
+  NSMenuItem *rotLeft = [appCmds addItemWithTitle:@"Rotate Left" action:@selector(rotateFrontAppLeft:)
+                                    keyEquivalent:[NSString stringWithCharacters:&leftArrow length:1]];
+  rotLeft.target = self;
+  rotLeft.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+  NSMenuItem *rotRight = [appCmds addItemWithTitle:@"Rotate Right" action:@selector(rotateFrontAppRight:)
+                                     keyEquivalent:[NSString stringWithCharacters:&rightArrow length:1]];
+  rotRight.target = self;
+  rotRight.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+  _foldAppItem = [appCmds addItemWithTitle:@"Unfold" action:@selector(toggleFrontAppFold:) keyEquivalent:@"u"];
+  _foldAppItem.target = self;
 
   NSMenu *win = [[NSMenu alloc] initWithTitle:@"Window"];
   [win addItemWithTitle:@"Launcher" action:@selector(showLauncher:) keyEquivalent:@"0"].target = self;
@@ -383,6 +395,13 @@ static BOOL SameProfile(NSString *a, NSString *b) {
   }
   if (a == @selector(quitFrontApp:) || a == @selector(showFrontAppLog:) || a == @selector(showFrontAppLayers:)) {
     return r != nil;
+  }
+  if (a == @selector(rotateFrontAppLeft:) || a == @selector(rotateFrontAppRight:)) {
+    return r != nil && ![r.device.family isEqualToString:@"Apple Watch"];
+  }
+  if (a == @selector(toggleFrontAppFold:)) {
+    item.title = r.session.isUnfolded ? @"Fold" : @"Unfold";
+    return r != nil && r.session.isFoldable;
   }
   if (a == @selector(showFrontAppKeychain:)) {
     return r.appPath != nil;
@@ -456,6 +475,15 @@ static BOOL SameProfile(NSString *a, NSString *b) {
   if (session) {
     [SRLayerWindow showForSession:session];
   }
+}
+- (void)rotateFrontAppLeft:(id)s {
+  [[self frontRequest].session rotateLeft];
+}
+- (void)rotateFrontAppRight:(id)s {
+  [[self frontRequest].session rotateRight];
+}
+- (void)toggleFrontAppFold:(id)s {
+  [[self frontRequest].session toggleFold];
 }
 - (void)showFrontAppKeychain:(id)s {
   NSString *path = [self frontRequest].appPath;
@@ -1191,6 +1219,37 @@ static NSSize ScreenSize(NSDictionary<NSString *, NSString *> *env) {
   return w > 0 && h > 0 && scale > 0 ? NSMakeSize(round(w / scale), round(h / scale)) : NSMakeSize(402, 874);
 }
 
+static NSInteger InitialOrientation(NSArray<NSString *> *env) {
+  NSString *val = nil;
+  for (NSString *kv in env) {
+    if ([kv hasPrefix:@"SCENES_ORIENTATION="]) {
+      val = [kv substringFromIndex:19].lowercaseString;
+    }
+  }
+  if ([val isEqualToString:@"portrait"] || [val isEqualToString:@"1"]) {
+    return SR_ORIENT_PORTRAIT;
+  }
+  if ([val isEqualToString:@"portrait-upside-down"] || [val isEqualToString:@"upside-down"] || [val isEqualToString:@"2"]) {
+    return SR_ORIENT_PORTRAIT_UPSIDE_DOWN;
+  }
+  if ([val isEqualToString:@"landscape"] || [val isEqualToString:@"landscape-right"] || [val isEqualToString:@"3"]) {
+    return SR_ORIENT_LANDSCAPE_RIGHT;
+  }
+  if ([val isEqualToString:@"landscape-left"] || [val isEqualToString:@"4"]) {
+    return SR_ORIENT_LANDSCAPE_LEFT;
+  }
+  return 0;   // unspecified: let posture default apply
+}
+static BOOL InitialUnfolded(NSArray<NSString *> *env) {
+  NSString *val = nil;
+  for (NSString *kv in env) {
+    if ([kv hasPrefix:@"SCENES_POSTURE="]) {
+      val = [kv substringFromIndex:15].lowercaseString;
+    }
+  }
+  return [val isEqualToString:@"unfolded"] || [val isEqualToString:@"1"];
+}
+
 - (void)launch:(SRRequest *)r {
   NSMutableDictionary<NSString *, NSString *> *vars = [NSMutableDictionary dictionary];
   for (NSString *kv in [SREnvironment environment:r.env withOverrides:[self displayVariablesForScene:r.env]]) {
@@ -1205,6 +1264,23 @@ static NSSize ScreenSize(NSDictionary<NSString *, NSString *> *env) {
   }
   SRSession *s = [[SRSession alloc] initWithTitle:title screenSize:ScreenSize(vars)
                                      cornerRadius:SRDeviceCornerRadius(vars[@"SIMULATOR_CAPABILITIES"])];
+  if (r.device) {
+    [s setCoverCornerRadiiTL:r.device.cornerRadiusUL tr:r.device.cornerRadiusUR
+                          br:r.device.cornerRadiusLR bl:r.device.cornerRadiusLL];
+    if (r.device.hasInnerScreen) {
+      double isc = r.device.innerScreenScale > 0 ? r.device.innerScreenScale : 3;
+      NSSize innerPt = NSMakeSize(round(r.device.innerScreenWidth / isc), round(r.device.innerScreenHeight / isc));
+      NSInteger defO = r.device.innerNativeOrientation == 270 ? SR_ORIENT_LANDSCAPE_RIGHT
+                     : r.device.innerNativeOrientation == 90 ? SR_ORIENT_LANDSCAPE_LEFT
+                     : r.device.innerNativeOrientation == 180 ? SR_ORIENT_PORTRAIT_UPSIDE_DOWN : SR_ORIENT_PORTRAIT;
+      [s configureInnerScreenSize:innerPt defaultOrientation:defO
+                          radiiTL:r.device.innerCornerRadiusUL tr:r.device.innerCornerRadiusUR
+                               br:r.device.innerCornerRadiusLR bl:r.device.innerCornerRadiusLL];
+    }
+  }
+  if (![r.device.family isEqualToString:@"Apple Watch"]) {
+    [s setInitialPosture:InitialUnfolded(r.env) orientation:InitialOrientation(r.env)];
+  }
   s.appPath = r.appPath;
   s.headless = r.headless;
   r.session = s;

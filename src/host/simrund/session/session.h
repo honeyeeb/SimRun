@@ -22,11 +22,24 @@ typedef void (^SRSessionExitHandler)(SRSession *session, int waitStatus);
 // renders, and screenshots, scripts and inspection work as usual. Set before -spawnArgv:…. -bringToFront shows the
 // window after all (the launcher asked for the app), and the session stops being headless.
 @property (nonatomic, getter=isHeadless) BOOL headless;
+@property (nonatomic, readonly) NSInteger orientation;   // SR_ORIENT_* (1 portrait, 2 upside-down, 3 landscapeRight, 4 landscapeLeft)
+@property (nonatomic, readonly) BOOL isFoldable;
+@property (nonatomic, readonly, getter=isUnfolded) BOOL unfolded;
 
 // Creates the window and the session port (what the app finds in mach_ports_lookup()[0]: frames + its input port).
 // `screenSize` (points) and `cornerRadius` are the simulated device's screen; the window follows the size of the frames
 // the app presents.
 - (instancetype)initWithTitle:(NSString *)title screenSize:(NSSize)screenSize cornerRadius:(CGFloat)cornerRadius;
+- (void)setCoverCornerRadiiTL:(CGFloat)tl tr:(CGFloat)tr br:(CGFloat)br bl:(CGFloat)bl;
+- (void)configureInnerScreenSize:(NSSize)innerSize defaultOrientation:(NSInteger)defaultOrient
+                        radiiTL:(CGFloat)tl tr:(CGFloat)tr br:(CGFloat)br bl:(CGFloat)bl;
+- (void)setInitialPosture:(BOOL)unfolded orientation:(NSInteger)orientation;
+- (void)setInitialOrientation:(NSInteger)orientation;
+- (void)setOrientation:(NSInteger)orientation;
+- (void)setUnfolded:(BOOL)unfolded;
+- (void)toggleFold;
+- (void)rotateLeft;
+- (void)rotateRight;
 // Spawns `argv[0]` with `env`, bootstrap port `bootstrap` (a simns namespace), stdio `fds` (-1 = inherit), working dir `cwd`.
 - (BOOL)spawnArgv:(NSArray<NSString *> *)argv env:(NSArray<NSString *> *)env cwd:(NSString *)cwd
         bootstrap:(mach_port_t)bootstrap fds:(const int[3])fds error:(NSString **)error;

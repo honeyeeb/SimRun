@@ -23,7 +23,10 @@ extern int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *, co
 // don't type with (arrows, Return, Delete, Escape: -doCommandBySelector:) and ⌘/⌃ shortcuts still go as keys.
 @interface SRView : NSView <NSTextInputClient>
 @property mach_port_t inputPort;
-@property NSSize pointSize;   // the app's screen in points; the view may be scaled (window resized)
+@property NSSize pointSize;   // the app's screen in points (oriented); the view may be scaled (window resized)
+@property (nonatomic) CALayer *surfaceLayer;
+@property (nonatomic) NSInteger orientation;
+- (void)layoutSurfaceLayer;
 - (void)textInputFocused:(BOOL)focused caret:(NSRect)caret;
 - (void)post:(sr_input_msg_t *)m;
 - (void)sendText:(uint32_t)kind text:(NSString *)text selection:(NSRange)sel;
@@ -71,6 +74,33 @@ extern int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *, co
 }
 - (BOOL)isFlipped {
   return YES;
+}
+- (void)layoutSurfaceLayer {
+  if (!_surfaceLayer) {
+    return;
+  }
+  NSRect b = self.bounds;
+  BOOL landscape = _orientation == SR_ORIENT_LANDSCAPE_RIGHT || _orientation == SR_ORIENT_LANDSCAPE_LEFT;
+  CGFloat sign = self.layer.geometryFlipped ? 1.0 : -1.0;
+  CATransform3D t = CATransform3DIdentity;
+  if (_orientation == SR_ORIENT_PORTRAIT_UPSIDE_DOWN) {
+    t = CATransform3DMakeRotation(M_PI, 0, 0, 1);
+  } else if (_orientation == SR_ORIENT_LANDSCAPE_RIGHT) {
+    t = CATransform3DMakeRotation(-sign * M_PI_2, 0, 0, 1);
+  } else if (_orientation == SR_ORIENT_LANDSCAPE_LEFT) {
+    t = CATransform3DMakeRotation(sign * M_PI_2, 0, 0, 1);
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  _surfaceLayer.transform = CATransform3DIdentity;
+  _surfaceLayer.bounds = CGRectMake(0, 0, landscape ? NSHeight(b) : NSWidth(b), landscape ? NSWidth(b) : NSHeight(b));
+  _surfaceLayer.position = CGPointMake(NSMidX(b), NSMidY(b));
+  _surfaceLayer.transform = t;
+  [CATransaction commit];
+}
+- (void)layout {
+  [super layout];
+  [self layoutSurfaceLayer];
 }
 - (void)post:(sr_input_msg_t *)m {
   if (!self.inputPort) {
@@ -339,8 +369,12 @@ static NSString *SRPlainString(id s) {
   dispatch_source_t _portSource, _procSource;
   IOSurfaceRef _surface;
   NSMutableDictionary<NSNumber *, id> *_surfaces;
-  NSSize _contentSize;
+  NSSize _initialSize, _innerSize, _contentSize;
   CGFloat _contentScale;
+  SRCornerRadii _coverRadii, _innerRadii;
+  BOOL _isFoldable, _unfolded, _hasPendingPosture;
+  NSInteger _innerDefaultOrient;
+  NSInteger _orientation, _pendingOrientation;
   BOOL _exited, _sawFrame;
   dispatch_source_t _outSource;
   NSMutableString *_log;
@@ -365,6 +399,10 @@ static NSString *SRPlainString(id s) {
     return nil;
   }
   _title = [title copy];
+  _initialSize = screenSize;
+  _coverRadii = _innerRadii = (SRCornerRadii){ cornerRadius, cornerRadius, cornerRadius, cornerRadius };
+  _innerDefaultOrient = SR_ORIENT_PORTRAIT;
+  _orientation = SR_ORIENT_PORTRAIT;
   _surfaces = [NSMutableDictionary dictionary];
   _frameObservers = [NSMutableArray array];
   _textObservers = [NSMutableArray array];
@@ -372,18 +410,19 @@ static NSString *SRPlainString(id s) {
   // iPhone Mirroring–style window: just the device screen until the pointer nears its top edge
   _view = [[SRView alloc] initWithFrame:(NSRect){ NSZeroPoint, screenSize }];
   _view.pointSize = screenSize;
+  _view.orientation = _orientation;
   _view.wantsLayer = YES;
   _view.layer.backgroundColor = NSColor.blackColor.CGColor;
   _window = [[SRMirrorWindow alloc] initWithScreenView:_view size:screenSize cornerRadius:cornerRadius];
   _window.title = title;
   _window.delegate = self;
   _surfaceLayer = [CALayer layer];
-  _surfaceLayer.frame = _view.bounds;
-  _surfaceLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
   _surfaceLayer.contentsGravity = kCAGravityResize;
   // No implicit animations: every frame swaps `contents`, which would otherwise cross-fade for 0.25 s.
-  _surfaceLayer.actions = @{ @"contents": NSNull.null, @"contentsScale": NSNull.null, @"bounds": NSNull.null, @"position": NSNull.null };
+  _surfaceLayer.actions = @{ @"contents": NSNull.null, @"contentsScale": NSNull.null, @"bounds": NSNull.null, @"position": NSNull.null, @"transform": NSNull.null };
   [_view.layer addSublayer:_surfaceLayer];
+  _view.surfaceLayer = _surfaceLayer;
+  [_view layoutSurfaceLayer];
   [_window makeFirstResponder:_view];   // shown later, by -becomeReady
 
   mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &_port);
@@ -395,6 +434,122 @@ static NSString *SRPlainString(id s) {
   });
   dispatch_resume(_portSource);
   return self;
+}
+
+static SRCornerRadii RotateRadii(SRCornerRadii r, NSInteger orient) {
+  if (orient == SR_ORIENT_LANDSCAPE_RIGHT) {
+    return (SRCornerRadii){ r.tr, r.br, r.bl, r.tl };
+  }
+  if (orient == SR_ORIENT_PORTRAIT_UPSIDE_DOWN) {
+    return (SRCornerRadii){ r.br, r.bl, r.tl, r.tr };
+  }
+  if (orient == SR_ORIENT_LANDSCAPE_LEFT) {
+    return (SRCornerRadii){ r.bl, r.tl, r.tr, r.br };
+  }
+  return r;
+}
+- (void)setCoverCornerRadiiTL:(CGFloat)tl tr:(CGFloat)tr br:(CGFloat)br bl:(CGFloat)bl {
+  _coverRadii = (SRCornerRadii){ tl, tr, br, bl };
+  [self applyOrientationLayout];
+}
+- (void)configureInnerScreenSize:(NSSize)innerSize defaultOrientation:(NSInteger)defaultOrient
+                        radiiTL:(CGFloat)tl tr:(CGFloat)tr br:(CGFloat)br bl:(CGFloat)bl {
+  _isFoldable = innerSize.width > 0 && innerSize.height > 0;
+  _innerSize = innerSize;
+  _innerDefaultOrient = (defaultOrient >= SR_ORIENT_PORTRAIT && defaultOrient <= SR_ORIENT_LANDSCAPE_LEFT) ? defaultOrient : SR_ORIENT_PORTRAIT;
+  _innerRadii = (SRCornerRadii){ tl, tr, br, bl };
+}
+- (NSSize)orientedSize {
+  NSSize expected = (_isFoldable && _unfolded) ? _innerSize : _initialSize;
+  NSSize base = (!_isFoldable && _contentSize.width > 0 && _contentSize.height > 0) ? _contentSize : expected;
+  if (_isFoldable && _contentSize.width > 0 && _contentSize.height > 0 &&
+      fabs(_contentSize.width - expected.width) < 2 && fabs(_contentSize.height - expected.height) < 2) {
+    base = _contentSize;
+  }
+  BOOL landscape = _orientation == SR_ORIENT_LANDSCAPE_RIGHT || _orientation == SR_ORIENT_LANDSCAPE_LEFT;
+  return landscape ? NSMakeSize(base.height, base.width) : base;
+}
+- (void)applyOrientationLayout {
+  NSSize shown = [self orientedSize];
+  _view.orientation = _orientation;
+  _view.pointSize = shown;
+  _window.cornerRadii = RotateRadii((_isFoldable && _unfolded) ? _innerRadii : _coverRadii, _orientation);
+  _window.screenSize = shown;
+  [_view layoutSurfaceLayer];
+}
+- (void)setInitialPosture:(BOOL)unfolded orientation:(NSInteger)orientation {
+  _unfolded = _isFoldable && unfolded;
+  if (orientation >= SR_ORIENT_PORTRAIT && orientation <= SR_ORIENT_LANDSCAPE_LEFT) {
+    _orientation = orientation;
+  } else {
+    _orientation = _unfolded ? _innerDefaultOrient : SR_ORIENT_PORTRAIT;
+  }
+  [self applyOrientationLayout];
+}
+- (void)setInitialOrientation:(NSInteger)orientation {
+  if (orientation < SR_ORIENT_PORTRAIT || orientation > SR_ORIENT_LANDSCAPE_LEFT) {
+    return;
+  }
+  _orientation = orientation;
+  [self applyOrientationLayout];
+}
+- (void)setUnfolded:(BOOL)unfolded {
+  if (_exited || !_isFoldable || unfolded == _unfolded) {
+    return;
+  }
+  _unfolded = unfolded;
+  _orientation = _unfolded ? _innerDefaultOrient : SR_ORIENT_PORTRAIT;
+  [self applyOrientationLayout];
+  if (_view.inputPort) {
+    sr_input_msg_t m = {0};
+    m.kind = SR_IN_POSTURE;
+    m.keycode = _unfolded ? SR_POSTURE_UNFOLDED : SR_POSTURE_FOLDED;
+    m.modifiers = (uint32_t)_orientation;
+    [_view post:&m];
+  } else {
+    _hasPendingPosture = YES;
+  }
+}
+- (void)toggleFold {
+  [self setUnfolded:!_unfolded];
+}
+- (void)setOrientation:(NSInteger)orientation {
+  if (_exited || orientation < SR_ORIENT_PORTRAIT || orientation > SR_ORIENT_LANDSCAPE_LEFT) {
+    return;
+  }
+  if (orientation == _orientation) {
+    return;
+  }
+  _orientation = orientation;
+  [self applyOrientationLayout];
+  if (_view.inputPort) {
+    sr_input_msg_t m = {0};
+    m.kind = SR_IN_ORIENTATION;
+    m.keycode = (uint32_t)orientation;
+    [_view post:&m];
+  } else {
+    _pendingOrientation = orientation;
+  }
+}
+- (void)rotateLeft {
+  static const NSInteger next[] = {
+    [SR_ORIENT_PORTRAIT] = SR_ORIENT_LANDSCAPE_RIGHT,
+    [SR_ORIENT_LANDSCAPE_RIGHT] = SR_ORIENT_PORTRAIT_UPSIDE_DOWN,
+    [SR_ORIENT_PORTRAIT_UPSIDE_DOWN] = SR_ORIENT_LANDSCAPE_LEFT,
+    [SR_ORIENT_LANDSCAPE_LEFT] = SR_ORIENT_PORTRAIT,
+  };
+  NSInteger cur = (_orientation >= SR_ORIENT_PORTRAIT && _orientation <= SR_ORIENT_LANDSCAPE_LEFT) ? _orientation : SR_ORIENT_PORTRAIT;
+  [self setOrientation:next[cur]];
+}
+- (void)rotateRight {
+  static const NSInteger next[] = {
+    [SR_ORIENT_PORTRAIT] = SR_ORIENT_LANDSCAPE_LEFT,
+    [SR_ORIENT_LANDSCAPE_LEFT] = SR_ORIENT_PORTRAIT_UPSIDE_DOWN,
+    [SR_ORIENT_PORTRAIT_UPSIDE_DOWN] = SR_ORIENT_LANDSCAPE_RIGHT,
+    [SR_ORIENT_LANDSCAPE_RIGHT] = SR_ORIENT_PORTRAIT,
+  };
+  NSInteger cur = (_orientation >= SR_ORIENT_PORTRAIT && _orientation <= SR_ORIENT_LANDSCAPE_LEFT) ? _orientation : SR_ORIENT_PORTRAIT;
+  [self setOrientation:next[cur]];
 }
 
 // Put the window to the right of the other app windows (this process's and any standalone viewers'),
@@ -804,6 +959,25 @@ static NSString *SRPlainString(id s) {
                                             kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
     CGImageRef img = bm ? CGBitmapContextCreateImage(bm) : NULL;   // copies the pixels
     IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    if (img && _orientation != SR_ORIENT_PORTRAIT) {
+      BOOL landscape = _orientation == SR_ORIENT_LANDSCAPE_RIGHT || _orientation == SR_ORIENT_LANDSCAPE_LEFT;
+      size_t outW = landscape ? h : w, outH = landscape ? w : h;
+      CGContextRef rot = CGBitmapContextCreate(NULL, outW, outH, 8, outW * 4, cs,
+                                               kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+      if (rot) {
+        CGContextTranslateCTM(rot, outW / 2.0, outH / 2.0);
+        CGFloat angle = _orientation == SR_ORIENT_PORTRAIT_UPSIDE_DOWN ? M_PI
+                      : _orientation == SR_ORIENT_LANDSCAPE_RIGHT ? M_PI_2 : -M_PI_2;
+        CGContextRotateCTM(rot, angle);
+        CGContextDrawImage(rot, CGRectMake(-(CGFloat)w / 2.0, -(CGFloat)h / 2.0, (CGFloat)w, (CGFloat)h), img);
+        CGImageRef rotated = CGBitmapContextCreateImage(rot);
+        CGContextRelease(rot);
+        if (rotated) {
+          CGImageRelease(img);
+          img = rotated;
+        }
+      }
+    }
     if (img) {
       png = [NSMutableData data];
       CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png, CFSTR("public.png"), 1, NULL);
@@ -1061,6 +1235,21 @@ static NSString *SRPlainString(id s) {
           mach_port_deallocate(mach_task_self(), _view.inputPort);
         }
         _view.inputPort = m.p.port.name;
+        if (_hasPendingPosture) {
+          sr_input_msg_t pm = {0};
+          pm.kind = SR_IN_POSTURE;
+          pm.keycode = _unfolded ? SR_POSTURE_UNFOLDED : SR_POSTURE_FOLDED;
+          pm.modifiers = (uint32_t)_orientation;
+          _hasPendingPosture = NO;
+          _pendingOrientation = 0;
+          [_view post:&pm];
+        } else if (_pendingOrientation) {
+          sr_input_msg_t om = {0};
+          om.kind = SR_IN_ORIENTATION;
+          om.keycode = (uint32_t)_pendingOrientation;
+          _pendingOrientation = 0;
+          [_view post:&om];
+        }
         break;
       case SR_MSG_TEXT_STATE:
         if (m.h.msgh_size >= sizeof(sr_text_state_msg_t)) {
@@ -1099,9 +1288,8 @@ static NSString *SRPlainString(id s) {
         if (!NSEqualSizes(content, _contentSize) || sc != _contentScale) {
           _contentSize = content;
           _contentScale = sc;
-          _view.pointSize = content;
-          _window.screenSize = content;   // keeps the screen's top-left
           _surfaceLayer.contentsScale = sc;
+          [self applyOrientationLayout];
         }
         break;
       }

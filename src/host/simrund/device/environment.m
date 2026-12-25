@@ -92,11 +92,45 @@ static double Number(id v, double fallback) {
   d->_screenScale = Number(screen[@"main-screen-scale"], 0);
   d->_screenPitch = Number(screen[@"main-screen-pitch"], 0);
   d->_cornerRadius = Number(caps[@"DeviceCornerRadius"], 0);
+  d->_cornerRadiusUL = d->_cornerRadiusUR = d->_cornerRadiusLR = d->_cornerRadiusLL = d->_cornerRadius;
   if (!d->_screenWidth || !d->_screenHeight || d->_screenScale <= 0) {
     return nil;
   }
+  NSArray *displays = [caps[@"displays"] isKindOfClass:NSArray.class] ? caps[@"displays"] : nil;
+  NSMutableArray<NSDictionary *> *integrated = [NSMutableArray array];
+  for (id item in displays) {
+    if ([item isKindOfClass:NSDictionary.class] && [item[@"displayType"] isEqual:@"integrated"]) {
+      [integrated addObject:item];
+    }
+  }
+  if (integrated.count >= 1) {
+    NSDictionary *primary = integrated[0];
+    d->_cornerRadiusUL = Number(primary[@"cornerRadiusUL"], d->_cornerRadius);
+    d->_cornerRadiusUR = Number(primary[@"cornerRadiusUR"], d->_cornerRadius);
+    d->_cornerRadiusLR = Number(primary[@"cornerRadiusLR"], d->_cornerRadius);
+    d->_cornerRadiusLL = Number(primary[@"cornerRadiusLL"], d->_cornerRadius);
+  }
+  if (integrated.count >= 2) {
+    NSDictionary *inner = integrated[1];
+    NSUInteger iw = (NSUInteger)Number(inner[@"width"], 0);
+    NSUInteger ih = (NSUInteger)Number(inner[@"height"], 0);
+    double isc = Number(inner[@"scale"], d->_screenScale);
+    if (iw > 0 && ih > 0 && isc > 0) {
+      d->_hasInnerScreen = YES;
+      d->_innerScreenWidth = iw;
+      d->_innerScreenHeight = ih;
+      d->_innerScreenScale = isc;
+      d->_innerScreenPitch = Number(inner[@"hdpi"], d->_screenPitch > 0 ? d->_screenPitch : 460);
+      d->_innerNativeOrientation = (NSInteger)Number(inner[@"nativeOrientation"], 0);
+      double defR = d->_cornerRadius;
+      d->_innerCornerRadiusUL = Number(inner[@"cornerRadiusUL"], defR);
+      d->_innerCornerRadiusUR = Number(inner[@"cornerRadiusUR"], defR);
+      d->_innerCornerRadiusLR = Number(inner[@"cornerRadiusLR"], defR);
+      d->_innerCornerRadiusLL = Number(inner[@"cornerRadiusLL"], defR);
+    }
+  }
   NSMutableDictionary *env = [NSMutableDictionary dictionary];
-  NSDictionary *pe = [profile[@"environment"] isKindOfClass:NSDictionary.class] ? profile[@"environment"] : @{};
+  NSDictionary *pe = [profile[@"environment"] isKindOfClass:NSArray.class] ? @{} : [profile[@"environment"] isKindOfClass:NSDictionary.class] ? profile[@"environment"] : @{};
   [pe enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
     if ([k isKindOfClass:NSString.class] && [v isKindOfClass:NSString.class]) {
       env[k] = v;
@@ -118,6 +152,13 @@ static double Number(id v, double fallback) {
   v[@"SIMULATOR_MAINSCREEN_HEIGHT"] = [NSString stringWithFormat:@"%lu", (unsigned long)_screenHeight];
   v[@"SIMULATOR_MAINSCREEN_SCALE"] = [NSString stringWithFormat:@"%f", _screenScale];
   v[@"SIMULATOR_MAINSCREEN_PITCH"] = [NSString stringWithFormat:@"%f", _screenPitch > 0 ? _screenPitch : 460];
+  if (_hasInnerScreen) {
+    v[@"SIMULATOR_INNERSCREEN_WIDTH"] = [NSString stringWithFormat:@"%lu", (unsigned long)_innerScreenWidth];
+    v[@"SIMULATOR_INNERSCREEN_HEIGHT"] = [NSString stringWithFormat:@"%lu", (unsigned long)_innerScreenHeight];
+    v[@"SIMULATOR_INNERSCREEN_SCALE"] = [NSString stringWithFormat:@"%f", _innerScreenScale];
+    v[@"SIMULATOR_INNERSCREEN_PITCH"] = [NSString stringWithFormat:@"%f", _innerScreenPitch > 0 ? _innerScreenPitch : 460];
+    v[@"SIMULATOR_INNERSCREEN_ORIENTATION"] = [NSString stringWithFormat:@"%ld", (long)_innerNativeOrientation];
+  }
   return v;
 }
 @end
