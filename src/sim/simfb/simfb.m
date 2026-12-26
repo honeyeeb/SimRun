@@ -82,9 +82,19 @@ typedef void (^SFBSwapCallback)(CFErrorRef err, id swapchain, uint64_t t0, uint6
 @implementation SFBSwap @end
 
 static atomic_uint_fast64_t gSeq;
-static SFBDisp *gMain;
+static SFBDisp *gMain, *gInner;
+static _Atomic uint32_t gActiveDisplayID = 1;
+static _Atomic uint32_t gViewerSurfaceID;
 EXPORT uint64_t SimRunFBFrameCount(void) {
   return atomic_load(&gSeq);
+}
+EXPORT void SimRunFBSetActiveDisplay(uint32_t displayID) {
+  uint32_t target = (displayID == 3 && gInner) ? 3 : 1;
+  uint32_t prev = atomic_exchange(&gActiveDisplayID, target);
+  if (prev != target) {
+    atomic_store(&gViewerSurfaceID, 0);
+    LOG("active display -> %u\n", target);
+  }
 }
 
 // ---- the viewer sink (protocol.h): every presented frame is shown in the host's window.
@@ -106,7 +116,6 @@ static SRDisplayBuffer gDB[kDisplayBuffers];
 static int gLastSent = -1;
 static _Atomic uint64_t gOnScreenSeq;          // newest frame the host confirmed on screen
 static mach_port_t gViewer, gAckPort;
-static uint32_t gViewerSurfaceID;
 static uint64_t gDropped;
 
 static dispatch_source_t gAckSource;   // strong: under ARC a local source would be released (and cancelled) on return
@@ -263,25 +272,36 @@ static void copy_surface(IOSurfaceRef dst, IOSurfaceRef src, void (^done)(void))
   done();
 }
 static void viewer_present(IOSurfaceRef surf, uint64_t seq, SFBDisp *d) {
-  if (!gViewer) {
+  if (!gViewer || d->display_id != atomic_load(&gActiveDisplayID)) {
     return;
   }
-  int i = take_display_buffer(surf);
-  if (i < 0) {
-    if (++gDropped % 30 == 1) {
-      LOG("viewer: host behind, dropped %llu frames\n", gDropped);
+  int i = -1;
+  IOSurfaceRef dst = NULL;
+  mach_port_t dstPort = MACH_PORT_NULL;
+  @synchronized(gMain) {
+    i = take_display_buffer(surf);
+    if (i < 0) {
+      if (++gDropped % 30 == 1) {
+        LOG("viewer: host behind, dropped %llu frames\n", gDropped);
+      }
+      return;
     }
-    return;
+    SRDisplayBuffer *b = &gDB[i];
+    b->seq = seq;
+    b->sentAt = now_ms();
+    gLastSent = i;   // reserved until the host acknowledges a newer frame
+    dst = (IOSurfaceRef)CFRetain(b->surf);
+    dstPort = b->port;
   }
-  SRDisplayBuffer *b = &gDB[i];
-  b->seq = seq;
-  b->sentAt = now_ms();
-  gLastSent = i;   // reserved until the host acknowledges a newer frame
-  IOSurfaceRef dst = (IOSurfaceRef)CFRetain(b->surf);
-  mach_port_t dstPort = b->port;
+  uint32_t dispID = d->display_id;
   float scale = d->mode.scale;
   uint64_t c0 = mach_absolute_time();
   copy_surface(dst, surf, ^{   // runs once `dst` holds the frame (GPU completion, or right away for the CPU path)
+    if (dispID != atomic_load(&gActiveDisplayID)) {
+      gDB[i].seq = 0;
+      CFRelease(dst);
+      return;
+    }
     if (gLog) {
       static mach_timebase_info_data_t tb;
       if (!tb.denom) {
@@ -300,7 +320,8 @@ static void viewer_present(IOSurfaceRef surf, uint64_t seq, SFBDisp *d) {
       }
     }
     BOOL sent = NO;
-    if (IOSurfaceGetID(dst) != gViewerSurfaceID) {
+    uint32_t dstID = IOSurfaceGetID(dst);
+    if (dstID != atomic_load(&gViewerSurfaceID)) {
       sr_port_msg_t m = {0};
       m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
       m.h.msgh_size = sizeof m;
@@ -313,16 +334,20 @@ static void viewer_present(IOSurfaceRef surf, uint64_t seq, SFBDisp *d) {
       m.w = (uint32_t)IOSurfaceGetWidth(dst);
       m.h_px = (uint32_t)IOSurfaceGetHeight(dst);
       m.scale = scale;
-      gViewerSurfaceID = mach_msg(&m.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, 0, 100, 0) == KERN_SUCCESS ? IOSurfaceGetID(dst) : 0;
+      if (mach_msg(&m.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, 0, 100, 0) == KERN_SUCCESS) {
+        atomic_store(&gViewerSurfaceID, dstID);
+      } else {
+        atomic_store(&gViewerSurfaceID, 0);
+      }
     }
-    if (gViewerSurfaceID == IOSurfaceGetID(dst)) {
+    if (atomic_load(&gViewerSurfaceID) == dstID) {
       static int check = -1;
       if (check < 0) {
         check = getenv("SIMFB_CHECK") != NULL;
       }
       sr_frame_msg_t f = { .h = { .msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE), .msgh_size = sizeof f,
                                   .msgh_remote_port = gViewer, .msgh_local_port = gAckPort, .msgh_id = SR_MSG_FRAME },
-                           .seq = (uint32_t)seq, .surface_id = IOSurfaceGetID(dst),
+                           .seq = (uint32_t)seq, .surface_id = dstID,
                            .checksum = check ? sr_surface_checksum(dst) : 0, .present_time = mach_absolute_time() };
       sent = mach_msg(&f.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof f, 0, 0, 0, 0) == KERN_SUCCESS;
       if (!sent) {
@@ -330,7 +355,7 @@ static void viewer_present(IOSurfaceRef surf, uint64_t seq, SFBDisp *d) {
       }
     }
     if (!sent) {
-      b->seq = 0;                 // never reached the host: free again
+      gDB[i].seq = 0;                 // never reached the host: free again
     }
     CFRelease(dst);
   });
@@ -359,10 +384,34 @@ static SFBDisp *main_display(void) {
     d->mode = (SimDisplayMode){ .mode_id = 0, .size = { w, h }, .scale = envu("SIMULATOR_MAINSCREEN_SCALE", 3),
       .pixel_format = 'BGRA', .colorspace = 1, .refresh_centihz = envu("SIMFB_REFRESH_CENTIHZ", 6000), .preferred = 1, .current = 1 };
     gMain = d;
+    uint32_t iw = envu("SIMULATOR_INNERSCREEN_WIDTH", 0), ih = envu("SIMULATOR_INNERSCREEN_HEIGHT", 0);
+    if (iw > 0 && ih > 0) {
+      SFBDisp *inner = [SFBDisp new];
+      inner->name = CFSTR("LCD-1");
+      inner->uid = CFSTR("PurpleInner");
+      inner->device_name = CFSTR("LCD-1");
+      inner->display_id = 3;
+      inner->type = 0 /* main/integrated */;
+      inner->flags = 1 /* power on */;
+      inner->dot_pitch = envu("SIMULATOR_INNERSCREEN_PITCH", d->dot_pitch);
+      inner->device = inner->canvas = (SimSize){ iw, ih };
+      inner->mode = (SimDisplayMode){ .mode_id = 0, .size = { iw, ih }, .scale = envu("SIMULATOR_INNERSCREEN_SCALE", d->mode.scale),
+        .pixel_format = 'BGRA', .colorspace = 1, .refresh_centihz = envu("SIMFB_REFRESH_CENTIHZ", 6000), .preferred = 1, .current = 1 };
+      gInner = inner;
+      const char *posture = getenv("SCENES_POSTURE");
+      if (posture && (strcasecmp(posture, "unfolded") == 0 || strcmp(posture, "1") == 0)) {
+        atomic_store(&gActiveDisplayID, 3);
+      }
+      LOG("inner display %ux%u @%u uid=PurpleInner (active=%u)\n", iw, ih, inner->mode.scale, atomic_load(&gActiveDisplayID));
+    }
     viewer_init();
     LOG("display %ux%u @%u uid=%s\n", w, h, d->mode.scale, [(__bridge NSString *)d->uid UTF8String]);
   });
   return gMain;
+}
+static NSArray *all_displays(void) {
+  main_display();
+  return gInner ? @[ gMain, gInner ] : @[ gMain ];
 }
 
 // ================= SFBConnection =================
@@ -380,7 +429,7 @@ EXPORT CFTypeRef SFBConnectionCreate(CFAllocatorRef a, CFStringRef label) {
   return CFBridgingRetain(c);
 }
 EXPORT bool SFBConnectionConnect(CFTypeRef c, CFErrorRef *err) {
-  ((__bridge SFBConn *)c)->displays = @[ main_display() ];
+  ((__bridge SFBConn *)c)->displays = all_displays();
   return true;
 }
 EXPORT uint64_t SFBConnectionGetID(CFTypeRef c) {
@@ -404,13 +453,27 @@ EXPORT void SFBConnectionSetDisplayDisconnectedHandler(CFTypeRef c, dispatch_que
   set_handler(c, q, blk, 2);
 }
 EXPORT CFArrayRef SFBConnectionCopyDisplays(CFTypeRef c, CFErrorRef *err) {
-  return CFBridgingRetain(@[ main_display() ]);
+  return CFBridgingRetain(all_displays());
 }
 EXPORT CFTypeRef SFBConnectionCopyDisplay(CFTypeRef c, uint32_t display_id) {
-  return display_id == main_display()->display_id ? CFBridgingRetain(main_display()) : NULL;
+  main_display();
+  if (display_id == gMain->display_id) {
+    return CFBridgingRetain(gMain);
+  }
+  if (gInner && display_id == gInner->display_id) {
+    return CFBridgingRetain(gInner);
+  }
+  return NULL;
 }
 EXPORT CFTypeRef SFBConnectionCopyDisplayByUID(CFTypeRef c, CFStringRef uid) {
-  return (uid && CFEqual(uid, main_display()->uid)) ? CFBridgingRetain(main_display()) : NULL;
+  main_display();
+  if (uid && CFEqual(uid, gMain->uid)) {
+    return CFBridgingRetain(gMain);
+  }
+  if (uid && gInner && CFEqual(uid, gInner->uid)) {
+    return CFBridgingRetain(gInner);
+  }
+  return NULL;
 }
 // display-server-side API (used by CoreSimulator tools, not by CA) -> unsupported
 EXPORT CFTypeRef SFBConnectionCreateDisplay(CFTypeRef c, ...) {

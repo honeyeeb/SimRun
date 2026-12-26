@@ -79,6 +79,16 @@
 - (void)setSafeAreaInsetsLandscapeLeft:(UIEdgeInsets)i;
 - (void)setSafeAreaInsetsLandscapeRight:(UIEdgeInsets)i;
 - (void)setPersistenceIdentifier:(NSString *)p;
+- (void)setSystemProvidesVerticalBars:(BOOL)b;
+- (void)setBarPositionResolver:(id)r;
+- (void)setBarSizeClassResolver:(id)r;
+@end
+@interface NSObject (SRVerticalBarResolvers)
+- (instancetype)initWithPreferredBarPositionForPortrait:(long long)p landscape:(long long)l;
+- (instancetype)initWithRotatingPreferredVerticalBarPositionForPortraitAndLandscapeLeft:(long long)p;
+- (instancetype)initWithConstantBarSizeClass:(long long)sc;
+- (instancetype)initWithBarSizeClassForPortraitTop:(long long)pt portraitLeft:(long long)pl portraitBottom:(long long)pb portraitRight:(long long)pr
+                                      landscapeTop:(long long)lt landscapeLeft:(long long)ll landscapeBottom:(long long)lb landscapeRight:(long long)lr;
 @end
 // UISApplicationSupportDisplayEdgeInfo (what SpringBoard tells apps about the display's edges) and its insets
 @interface NSObject (SRDisplayEdgeInfo)
@@ -98,6 +108,15 @@ static void SRWorkspaceAsync(dispatch_block_t block);
 
 // ---------------------------------------------------------------- config
 static CGFloat gW = 402, gH = 874, gScale = 3;
+static CGFloat gCoverW = 402, gCoverH = 874, gCoverScale = 3;
+static CGFloat gInnerW, gInnerH, gInnerScale = 3;
+static BOOL gHasInner;
+static UIInterfaceOrientation gInnerDefaultOrient = UIInterfaceOrientationPortrait;
+static UIInterfaceOrientation gInitOrient = UIInterfaceOrientationPortrait;
+static long gCurrentOrient = UIInterfaceOrientationPortrait;
+static int gPosture;   // 0 = folded (cover), 1 = unfolded (inner)
+static SRScenesDisplayCallback gDisplayCB;
+static void *gDisplayCtx;
 static NSString *gSceneID;
 static id gWorkspace, gScenesClient, gHost, gConn, gIdentity;
 static id gCurrentSettings; // last settings we sent (immutable FBSSceneSettings subclass)
@@ -121,6 +140,23 @@ __attribute__((visibility("default"))) void SRScenesSetLayersCallback(SRScenesLa
 static uint32_t gMainContextID;
 __attribute__((visibility("default"))) uint32_t SRScenesGetMainContextID(void) {
   return gMainContextID;
+}
+__attribute__((visibility("default"))) long SRScenesGetOrientation(void) {
+  return gCurrentOrient;
+}
+__attribute__((visibility("default"))) int SRScenesGetPosture(void) {
+  return gPosture;
+}
+__attribute__((visibility("default"))) void SRScenesSetDisplayCallback(SRScenesDisplayCallback cb, void *ctx) {
+  gDisplayCB = cb;
+  gDisplayCtx = ctx;
+}
+static void SRNotifyDisplay(int posture, long orient) {
+  gPosture = posture;
+  gCurrentOrient = orient;
+  if (gDisplayCB) {
+    gDisplayCB(posture, orient, gDisplayCtx);
+  }
 }
 
 static void SRReportLayers(void) {
@@ -230,7 +266,8 @@ static void SRReportLayers(void) {
   return nil;
 }
 - (id)remoteProcess {
-  return nil;
+  Class PH = NSClassFromString(@"BSProcessHandle");
+  return [PH respondsToSelector:@selector(processHandle)] ? ((id (*)(id, SEL))objc_msgSend)(PH, @selector(processHandle)) : nil;
 }
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s {
   NSMethodSignature *m = [super methodSignatureForSelector:s];
@@ -312,13 +349,54 @@ static void SRApplySettings(id<SRMutableSceneSettings> s, CGFloat w, CGFloat h, 
     [s setUserInterfaceStyle:UIUserInterfaceStyleLight];
     [s setCanShowAlerts:YES];
     SRLoadSafeArea();
-    [s setStatusBarHeight:gInsetsPortrait.top];
-    [s setDefaultStatusBarHeight:gInsetsPortrait.top forOrientation:UIInterfaceOrientationPortrait];
-    [s setSafeAreaInsetsPortrait:gInsetsPortrait];
-    [s setSafeAreaInsetsPortraitUpsideDown:gInsetsUpsideDown];
-    [s setSafeAreaInsetsLandscapeLeft:gInsetsLandscape];
-    [s setSafeAreaInsetsLandscapeRight:gInsetsLandscape];
+    UIEdgeInsets pInsets = gPosture ? UIEdgeInsetsMake(24, 0, 20, 0) : gInsetsPortrait;
+    UIEdgeInsets uInsets = gPosture ? UIEdgeInsetsMake(24, 0, 20, 0) : gInsetsUpsideDown;
+    UIEdgeInsets lInsets = gPosture ? UIEdgeInsetsMake(24, 0, 20, 0) : gInsetsLandscape;
+    [s setStatusBarHeight:pInsets.top];
+    [s setDefaultStatusBarHeight:pInsets.top forOrientation:UIInterfaceOrientationPortrait];
+    [s setSafeAreaInsetsPortrait:pInsets];
+    [s setSafeAreaInsetsPortraitUpsideDown:uInsets];
+    [s setSafeAreaInsetsLandscapeLeft:lInsets];
+    [s setSafeAreaInsetsLandscapeRight:lInsets];
     [s setPersistenceIdentifier:gSceneID];
+    // iPhone Duo (foldable) vertical side tab bar: SpringBoard's SBSceneBarPositionResolverUtility sets
+    // systemProvidesVerticalBars + barPositionResolver + barSizeClassResolver on FBSSceneSettings (iOS 27+).
+    if (gHasInner && [(id)s respondsToSelector:@selector(setSystemProvidesVerticalBars:)]) {
+      [s setSystemProvidesVerticalBars:YES];
+      Class PosC = NSClassFromString(@"_UISceneBarPositionResolver");
+      if (PosC && [(id)s respondsToSelector:@selector(setBarPositionResolver:)]) {
+        id pr = nil;
+        if (gPosture) {
+          if ([PosC instancesRespondToSelector:@selector(initWithPreferredBarPositionForPortrait:landscape:)]) {
+            pr = [[PosC alloc] initWithPreferredBarPositionForPortrait:1 landscape:3];
+          }
+        } else {
+          if ([PosC instancesRespondToSelector:@selector(initWithRotatingPreferredVerticalBarPositionForPortraitAndLandscapeLeft:)]) {
+            pr = [[PosC alloc] initWithRotatingPreferredVerticalBarPositionForPortraitAndLandscapeLeft:3];
+          }
+        }
+        if (pr) {
+          [s setBarPositionResolver:pr];
+        }
+      }
+      Class ScC = NSClassFromString(@"_UISceneBarSizeClassResolver");
+      if (ScC && [(id)s respondsToSelector:@selector(setBarSizeClassResolver:)]) {
+        id sr = nil;
+        if (gPosture) {
+          if ([ScC instancesRespondToSelector:@selector(initWithConstantBarSizeClass:)]) {
+            sr = [[ScC alloc] initWithConstantBarSizeClass:2];
+          }
+        } else {
+          if ([ScC instancesRespondToSelector:@selector(initWithBarSizeClassForPortraitTop:portraitLeft:portraitBottom:portraitRight:landscapeTop:landscapeLeft:landscapeBottom:landscapeRight:)]) {
+            sr = [[ScC alloc] initWithBarSizeClassForPortraitTop:2 portraitLeft:2 portraitBottom:2 portraitRight:2
+                                                    landscapeTop:1 landscapeLeft:1 landscapeBottom:1 landscapeRight:1];
+          }
+        }
+        if (sr) {
+          [s setBarSizeClassResolver:sr];
+        }
+      }
+    }
   }
 }
 
@@ -346,14 +424,26 @@ static void SRCreateScene(void) {
     [params setDisplay:dc];
   }
   [params updateSettingsWithBlock:^(id s) {
-    SRApplySettings(s, gW, gH, YES, UIInterfaceOrientationPortrait);
+    SRApplySettings(s, gW, gH, YES, gInitOrient);
   }];
+  SRNotifyDisplay(gPosture, gInitOrient);
   gCurrentSettings = [[params settings] copy];
   id identity = gIdentity = [IdentityC identityForIdentifier:gSceneID workspaceIdentifier:@"com.apple.frontboard.systemappservices"];
   id tc = SRNewTransitionContext();
   LOG("createScene %s %gx%g@%g display=%s", gSceneID.UTF8String, gW, gH, gScale, dc ? "main" : "nil");
   [gScenesClient createSceneWithIdentity:identity parameters:params transitionContext:tc completion:^(id err) {
     LOG("createScene completion err=%s", [[err description] UTF8String]);
+    id scene = [gScenesClient sceneWithIdentity:identity];
+    // Install the specification's default FBSSceneExtensions (e.g. _UISceneGeometryExtension ->
+    // _UISceneBarPositionClientComponent, which drives iPhone Duo's vertical side tab bar traits).
+    if (scene && [spec respondsToSelector:@selector(defaultExtensions)] && [scene respondsToSelector:@selector(addLocalExtensions:)]) {
+      NSArray *exts = ((id (*)(id, SEL))objc_msgSend)(spec, @selector(defaultExtensions));
+      if (exts.count) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+          ((void (*)(id, SEL, id))objc_msgSend)(scene, @selector(addLocalExtensions:), exts);
+        });
+      }
+    }
   }];
 }
 
@@ -361,17 +451,86 @@ static void SRCreateScene(void) {
 __attribute__((visibility("default")))
 void SRScenesUpdate(CGFloat w, CGFloat h, BOOL foreground, long orient) {
   SRWorkspaceAsync(^{
+    if (!gCurrentSettings) {
+      return;
+    }
+    gW = w;
+    gH = h;
     id m = [gCurrentSettings mutableCopy];
     SRApplySettings(m, w, h, foreground, orient);
     id newSettings = [m copy];
     id diff = [NSClassFromString(@"FBSSceneSettingsDiff") diffFromSettings:gCurrentSettings toSettings:newSettings];
     gCurrentSettings = newSettings;
-    LOG("updateScene %gx%g fg=%d orient=%ld", w, h, foreground, (long)orient);
+    SRNotifyDisplay(gPosture, orient);
+    LOG("updateScene %gx%g fg=%d orient=%ld posture=%d", w, h, foreground, (long)orient, gPosture);
     [gScenesClient sceneID:gIdentity updateWithSettingsDiff:diff
          transitionContext:SRNewTransitionContext()
                 completion:^(id err) {
       if (err) {
         LOG("updateScene err=%s", [[err description] UTF8String]);
+      }
+    }];
+  });
+}
+
+__attribute__((visibility("default")))
+void SRScenesSetOrientation(long orient) {
+  if (orient < UIInterfaceOrientationPortrait || orient > UIInterfaceOrientationLandscapeLeft) {
+    return;
+  }
+  SRWorkspaceAsync(^{
+    if (!gCurrentSettings) {
+      SRNotifyDisplay(gPosture, orient);
+      return;
+    }
+    id m = [gCurrentSettings mutableCopy];
+    SRApplySettings(m, gW, gH, YES, orient);
+    id newSettings = [m copy];
+    id diff = [NSClassFromString(@"FBSSceneSettingsDiff") diffFromSettings:gCurrentSettings toSettings:newSettings];
+    gCurrentSettings = newSettings;
+    SRNotifyDisplay(gPosture, orient);
+    LOG("updateScene %gx%g fg=1 orient=%ld posture=%d", gW, gH, (long)orient, gPosture);
+    [gScenesClient sceneID:gIdentity updateWithSettingsDiff:diff
+         transitionContext:SRNewTransitionContext()
+                completion:^(id err) {
+      if (err) {
+        LOG("updateScene err=%s", [[err description] UTF8String]);
+      }
+    }];
+  });
+}
+
+__attribute__((visibility("default")))
+void SRScenesSetPosture(int posture, long orient) {
+  if (!gHasInner) {
+    return;
+  }
+  int p = posture ? 1 : 0;
+  long targetOrient = (orient >= UIInterfaceOrientationPortrait && orient <= UIInterfaceOrientationLandscapeLeft)
+                    ? orient : (p ? gInnerDefaultOrient : UIInterfaceOrientationPortrait);
+  CGFloat w = p ? gInnerW : gCoverW;
+  CGFloat h = p ? gInnerH : gCoverH;
+  SRWorkspaceAsync(^{
+    gPosture = p;
+    gW = w;
+    gH = h;
+    gScale = p ? gInnerScale : gCoverScale;
+    if (!gCurrentSettings) {
+      SRNotifyDisplay(p, targetOrient);
+      return;
+    }
+    id m = [gCurrentSettings mutableCopy];
+    SRApplySettings(m, w, h, YES, targetOrient);
+    id newSettings = [m copy];
+    id diff = [NSClassFromString(@"FBSSceneSettingsDiff") diffFromSettings:gCurrentSettings toSettings:newSettings];
+    gCurrentSettings = newSettings;
+    SRNotifyDisplay(p, targetOrient);
+    LOG("setPosture %d (%gx%g orient=%ld)", p, w, h, targetOrient);
+    [gScenesClient sceneID:gIdentity updateWithSettingsDiff:diff
+         transitionContext:SRNewTransitionContext()
+                completion:^(id err) {
+      if (err) {
+        LOG("setPosture err=%s", [[err description] UTF8String]);
       }
     }];
   });
@@ -619,6 +778,54 @@ void SRScenesStart(void) {
   if ((e = getenv("SCENES_SCALE"))) {
     gScale = atof(e);
   }
+  gCoverW = gW;
+  gCoverH = gH;
+  gCoverScale = gScale;
+  if ((e = getenv("SIMULATOR_INNERSCREEN_SCALE")) && atof(e) > 0) {
+    gInnerScale = atof(e);
+  } else {
+    gInnerScale = gCoverScale;
+  }
+  if ((e = getenv("SIMULATOR_INNERSCREEN_WIDTH")) && atof(e) > 0) {
+    gInnerW = atof(e) / gInnerScale;
+  }
+  if ((e = getenv("SIMULATOR_INNERSCREEN_HEIGHT")) && atof(e) > 0) {
+    gInnerH = atof(e) / gInnerScale;
+  }
+  if (gInnerW > 0 && gInnerH > 0) {
+    gHasInner = YES;
+    int deg = (e = getenv("SIMULATOR_INNERSCREEN_ORIENTATION")) ? atoi(e) : 0;
+    if (deg == 270) {
+      gInnerDefaultOrient = UIInterfaceOrientationLandscapeRight;
+    } else if (deg == 90) {
+      gInnerDefaultOrient = UIInterfaceOrientationLandscapeLeft;
+    } else if (deg == 180) {
+      gInnerDefaultOrient = UIInterfaceOrientationPortraitUpsideDown;
+    }
+  }
+  if ((e = getenv("SCENES_POSTURE")) && *e && gHasInner) {
+    NSString *p = [@(e) lowercaseString];
+    if ([p isEqualToString:@"unfolded"] || [p isEqualToString:@"1"]) {
+      gPosture = 1;
+      gW = gInnerW;
+      gH = gInnerH;
+      gScale = gInnerScale;
+      gInitOrient = gInnerDefaultOrient;
+    }
+  }
+  if ((e = getenv("SCENES_ORIENTATION")) && *e) {
+    NSString *o = [@(e) lowercaseString];
+    if ([o isEqualToString:@"portrait"] || [o isEqualToString:@"1"]) {
+      gInitOrient = UIInterfaceOrientationPortrait;
+    } else if ([o isEqualToString:@"portrait-upside-down"] || [o isEqualToString:@"upside-down"] || [o isEqualToString:@"2"]) {
+      gInitOrient = UIInterfaceOrientationPortraitUpsideDown;
+    } else if ([o isEqualToString:@"landscape"] || [o isEqualToString:@"landscape-right"] || [o isEqualToString:@"3"]) {
+      gInitOrient = UIInterfaceOrientationLandscapeRight;
+    } else if ([o isEqualToString:@"landscape-left"] || [o isEqualToString:@"4"]) {
+      gInitOrient = UIInterfaceOrientationLandscapeLeft;
+    }
+  }
+  gCurrentOrient = gInitOrient;
   gSceneID = [NSString stringWithFormat:@"sceneID:%@-default", NSBundle.mainBundle.bundleIdentifier ?: @"app"];
   // watchOS: Carousel's scene identifier is the bundle identifier, and SPApplicationDelegate gives the scene its
   // SPApplicationSceneDelegate (and with it the app's window) only when the session's persistent identifier is that

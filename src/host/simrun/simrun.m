@@ -27,6 +27,9 @@ static const char kUsage[] =
   "        -r, --runtime <spec>   on this runtime of the app's platform: a build, version or RuntimeRoot\n"
   "                               (default: SimRun's iOS runtime, or the newest watchOS one)\n"
   "        -d, --device <name>    as this device type: a name or identifier (default: the runtime's)\n"
+  "        --orientation <name>   start in this orientation: portrait (default), landscape (landscape-right),\n"
+  "                               landscape-left or portrait-upside-down\n"
+  "        --unfolded             for foldable devices (e.g. iPhone Duo): start unfolded on the inner screen\n"
   "        --insert <dylib>       inject this sim dylib too\n"
   "        --with-watch-app       also run the Watch app an iPhone app contains (its Watch/ folder) on the paired\n"
   "                               Apple Watch\n"
@@ -350,12 +353,13 @@ static int Run(NSArray<NSString *> *args) {
   NSMutableDictionary *o = [NSMutableDictionary dictionary];
   NSMutableArray *rest = [NSMutableArray array];
   NSString *err = ParseOptions(args, @{ @"-p": @"profile", @"--profile": @"profile", @"-r": @"runtime", @"--runtime": @"runtime",
-                                        @"-d": @"device", @"--device": @"device", @"--insert": @"insert",
+                                        @"-d": @"device", @"--device": @"device", @"--orientation": @"orientation",
+                                        @"--unfolded": @"unfolded", @"--insert": @"insert",
                                         @"--headless": @"headless", @"--mute": @"mute", @"--pick": @"pick",
                                         @"--mic": @"mic", @"--mic-loop": @"micLoop",
                                         @"--camera": @"camera", @"--camera-loop": @"cameraLoop",
                                         @"--with-watch-app": @"withWatchApp" },
-                               [NSSet setWithObjects:@"--headless", @"--mute", @"--mic-loop", @"--camera-loop", @"--with-watch-app", nil], [NSSet setWithObject:@"--pick"],
+                               [NSSet setWithObjects:@"--headless", @"--mute", @"--mic-loop", @"--camera-loop", @"--with-watch-app", @"--unfolded", nil], [NSSet setWithObject:@"--pick"],
                                YES, o, rest);
   if (err) {
     Fail(@"%@", err);
@@ -397,15 +401,39 @@ static int Run(NSArray<NSString *> *args) {
   } else if (camLoop) {
     return Fail(@"--camera-loop goes with --camera <video file>");
   }
+  NSString *orientArg = o[@"orientation"];
+  NSString *orientEnv = nil;
+  if (orientArg) {
+    NSString *low = orientArg.lowercaseString;
+    if ([low isEqualToString:@"portrait"] || [low isEqualToString:@"1"]) {
+      orientEnv = @"1";
+    } else if ([low isEqualToString:@"portrait-upside-down"] || [low isEqualToString:@"upside-down"] || [low isEqualToString:@"2"]) {
+      orientEnv = @"2";
+    } else if ([low isEqualToString:@"landscape"] || [low isEqualToString:@"landscape-right"] || [low isEqualToString:@"3"]) {
+      orientEnv = @"3";
+    } else if ([low isEqualToString:@"landscape-left"] || [low isEqualToString:@"4"]) {
+      orientEnv = @"4";
+    } else {
+      return Fail(@"--orientation takes portrait, landscape, landscape-left, landscape-right or portrait-upside-down");
+    }
+  }
   NSMutableArray *env = [NSMutableArray array];
   BOOL mute = [o[@"mute"] isEqual:@YES];
-  // the app's own variables (app.dylib's audio and camera modules), replacing the terminal's
+  BOOL unfolded = [o[@"unfolded"] isEqual:@YES];
+  // the app's own variables (app.dylib's audio, camera and scenes modules), replacing the terminal's
   for (char **e = environ; *e; e++) {
     if (!(mute && !strncmp(*e, "AUDIO_MUTE=", 11)) && !(mic && !strncmp(*e, "AUDIO_INPUT=", 12)) &&
         !(micLoop && !strncmp(*e, "AUDIO_INPUT_LOOP=", 17)) && !(cam && !strncmp(*e, "CAMERA_INPUT=", 13)) &&
-        !(camLoop && !strncmp(*e, "CAMERA_INPUT_LOOP=", 18))) {
+        !(camLoop && !strncmp(*e, "CAMERA_INPUT_LOOP=", 18)) && !(orientEnv && !strncmp(*e, "SCENES_ORIENTATION=", 19)) &&
+        !(unfolded && !strncmp(*e, "SCENES_POSTURE=", 15))) {
       [env addObject:@(*e)];
     }
+  }
+  if (unfolded) {
+    [env addObject:@"SCENES_POSTURE=unfolded"];
+  }
+  if (orientEnv) {
+    [env addObject:[@"SCENES_ORIENTATION=" stringByAppendingString:orientEnv]];
   }
   if (mute) {
     [env addObject:@"AUDIO_MUTE=1"];
@@ -422,7 +450,7 @@ static int Run(NSArray<NSString *> *args) {
   if (camLoop) {
     [env addObject:@"CAMERA_INPUT_LOOP=1"];
   }
-  [o removeObjectsForKeys:@[ @"mute", @"mic", @"micLoop", @"camera", @"cameraLoop" ]];
+  [o removeObjectsForKeys:@[ @"mute", @"mic", @"micLoop", @"camera", @"cameraLoop", @"orientation", @"unfolded" ]];
   NSMutableDictionary *req = [@{ @"action": @"run", @"argv": rest, @"env": env, @"cwd": NSFileManager.defaultManager.currentDirectoryPath } mutableCopy];
   [req addEntriesFromDictionary:o];
 

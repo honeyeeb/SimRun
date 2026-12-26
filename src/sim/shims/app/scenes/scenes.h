@@ -8,8 +8,14 @@
 #include <stddef.h>
 #include <objc/objc.h>
 
-// Resize / rotate / foreground<->background the scene (UIInterfaceOrientation: 1 portrait, 3 landscapeRight, 4 landscapeLeft).
+// Resize / rotate / foreground<->background the scene (UIInterfaceOrientation: 1 portrait, 2 portraitUpsideDown, 3 landscapeRight, 4 landscapeLeft).
 void SRScenesUpdate(CGFloat width, CGFloat height, BOOL foreground, long orientation);
+void SRScenesSetOrientation(long orientation);
+void SRScenesSetPosture(int posture, long orientation);   // 0 = folded (cover), 1 = unfolded (inner); orientation 0 = default
+long SRScenesGetOrientation(void);
+int SRScenesGetPosture(void);
+typedef void (*SRScenesDisplayCallback)(int posture, long orientation, void *ctx);
+void SRScenesSetDisplayCallback(SRScenesDisplayCallback cb, void *ctx);
 // Called (on the FBS workspace queue) whenever the app's scene client settings change; contextIDs are the CAContext
 // ids of the scene's layers (FBSSceneClientSettings.layers), what a host renders via CALayerHost.contextId.
 typedef void (*SRScenesLayersCallback)(const uint32_t *contextIDs, const double *levels, size_t count, void *ctx);

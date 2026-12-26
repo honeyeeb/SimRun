@@ -914,6 +914,16 @@ static void SRHIDHandleInput(const sr_input_msg_t *m) {
       }
       break;
     }
+    case SR_IN_ORIENTATION: {
+      if (m->keycode >= SR_ORIENT_PORTRAIT && m->keycode <= SR_ORIENT_LANDSCAPE_LEFT) {
+        SRScenesSetOrientation((long)m->keycode);
+      }
+      break;
+    }
+    case SR_IN_POSTURE: {
+      SRScenesSetPosture(m->keycode ? SR_POSTURE_UNFOLDED : SR_POSTURE_FOLDED, (long)m->modifiers);
+      break;
+    }
     default:
       VLOG("unknown input kind %u", m->kind);
   }

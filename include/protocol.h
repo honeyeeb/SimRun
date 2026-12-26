@@ -55,10 +55,15 @@ static inline uint32_t sr_surface_checksum(IOSurfaceRef s) {
   return hash;
 }
 // SR_IN_TEXT: up to 63 bytes of text, committed (the textinput module); SR_MSG_TEXT is what the window sends.
+enum { SR_ORIENT_PORTRAIT = 1, SR_ORIENT_PORTRAIT_UPSIDE_DOWN = 2,
+       SR_ORIENT_LANDSCAPE_RIGHT = 3, SR_ORIENT_LANDSCAPE_LEFT = 4 };
+enum { SR_POSTURE_FOLDED = 0, SR_POSTURE_UNFOLDED = 1 };
 enum { SR_IN_TOUCH_BEGAN = 1, SR_IN_TOUCH_MOVED, SR_IN_TOUCH_ENDED, SR_IN_KEY_DOWN, SR_IN_KEY_UP, SR_IN_TEXT, SR_IN_RESIZE,
        SR_IN_SCROLL,        // x,y cursor; sr_scroll_payload_t in text
        SR_IN_GESTURE,       // trackpad magnify/rotate: x,y cursor; sr_gesture_payload_t in text
-       SR_IN_SMART_MAGNIFY  // trackpad two-finger double tap: x,y cursor
+       SR_IN_SMART_MAGNIFY, // trackpad two-finger double tap: x,y cursor
+       SR_IN_ORIENTATION,   // keycode = SR_ORIENT_* (1 portrait, 2 upside-down, 3 landscapeRight, 4 landscapeLeft)
+       SR_IN_POSTURE        // keycode = SR_POSTURE_* (0 folded/cover, 1 unfolded/inner); modifiers = SR_ORIENT_* (0 = default)
 };
 typedef struct {
   mach_msg_header_t h;
