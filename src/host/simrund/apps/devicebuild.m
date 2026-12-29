@@ -2,7 +2,8 @@
 // what dyld and the kernel check. The copy (a clone, so only the files changed take space):
 //   * arm64 iOS Mach-Os: fat files thinned to their arm64 slice; LC_BUILD_VERSION's platform made the simulator's (an
 //     old LC_VERSION_MIN_IPHONEOS replaced by an LC_BUILD_VERSION), or dyld_sim refuses to load them; a __RESTRICT
-//     segment renamed, or dyld would ignore DYLD_INSERT_LIBRARIES and SimRun's libraries with it
+//     segment renamed, or dyld would ignore DYLD_INSERT_LIBRARIES and SimRun's libraries with it; /usr/lib/libstdc++
+//     load commands rewritten to /usr/lib/libc++.1.dylib, since the iOS Simulator runtime no longer ships libstdc++
 //   * Info.plists: the platform keys say iphonesimulator
 //   * signatures: the device ones (and the provisioning profile) removed and everything signed again, ad hoc. An edited
 //     Mach-O no longer matches its signature, and the kernel kills a process that maps it. The entitlements go too: an
@@ -18,7 +19,14 @@
 #include <sys/xattr.h>
 
 // Part of the stamp: a change here converts every app again.
-static const int kConverterVersion = 1;
+static const int kConverterVersion = 3;
+
+static void EnsureExecutable(NSString *path) {
+  struct stat st;
+  if (stat(path.fileSystemRepresentation, &st) == 0 && !(st.st_mode & 0100)) {
+    chmod(path.fileSystemRepresentation, (st.st_mode & 07777) | ((st.st_mode & 0444) >> 2) | 0100);
+  }
+}
 
 // ---------------------------------------------------------------- Mach-O
 static BOOL IsMachO(NSString *path) {
@@ -102,6 +110,26 @@ static BOOL ConvertMachO(NSString *path, NSString **error) {
     if (c->cmd == LC_VERSION_MIN_IPHONEOS) {
       versionMin = (void *)c;
     }
+    if (c->cmd == LC_LOAD_DYLIB || c->cmd == LC_LOAD_WEAK_DYLIB || c->cmd == LC_REEXPORT_DYLIB || c->cmd == LC_LOAD_UPWARD_DYLIB) {
+      struct dylib_command *dl = (void *)c;
+      uint32_t off = dl->dylib.name.offset;
+      if (off >= sizeof *dl && off < c->cmdsize) {
+        char *name = (char *)c + off;
+        size_t maxLen = c->cmdsize - off;
+        size_t len = strnlen(name, maxLen);
+        static const char kLibcxx[] = "/usr/lib/libc++.1.dylib";
+        if (len < maxLen && sizeof kLibcxx <= maxLen &&
+            (!strcmp(name, "/usr/lib/libstdc++.6.dylib") ||
+             !strcmp(name, "/usr/lib/libstdc++.6.0.9.dylib") ||
+             !strcmp(name, "/usr/lib/libstdc++.dylib"))) {
+          memset(name, 0, maxLen);
+          memcpy(name, kLibcxx, sizeof kLibcxx - 1);
+          dl->dylib.compatibility_version = 0x00010000;
+          dl->dylib.current_version = 0x00010000;
+          changed = YES;
+        }
+      }
+    }
     if (c->cmd == LC_SEGMENT_64) {
       struct segment_command_64 *seg = (void *)c;
       if (!strncmp(seg->segname, "__RESTRICT", sizeof seg->segname)) {
@@ -143,7 +171,8 @@ static BOOL ConvertMachO(NSString *path, NSString **error) {
   }
 
   struct stat st;
-  mode_t mode = stat(path.fileSystemRepresentation, &st) == 0 ? st.st_mode & 07777 : 0755;
+  mode_t mode = stat(path.fileSystemRepresentation, &st) == 0 ? (st.st_mode & 07777) : 0755;
+  mode |= ((mode & 0444) >> 2) | 0100;
   if (![d writeToFile:path atomically:YES]) {
     *error = [NSString stringWithFormat:@"couldn't write %@", path];
     return NO;
@@ -316,6 +345,7 @@ static NSString *CacheDirectory(NSString *app) {
     if (!ConvertMachO(path, error)) {
       return nil;
     }
+    EnsureExecutable(path);
     [machOs addObject:path];
   }
   removexattr(out.fileSystemRepresentation, "com.apple.quarantine", XATTR_NOFOLLOW);
@@ -326,7 +356,9 @@ static NSString *CacheDirectory(NSString *app) {
   for (NSString *b in bundles) {
     id exe = [NSDictionary dictionaryWithContentsOfFile:[b stringByAppendingPathComponent:@"Info.plist"]][@"CFBundleExecutable"];
     if ([exe isKindOfClass:NSString.class]) {
-      [executables addObject:[b stringByAppendingPathComponent:exe]];
+      NSString *exePath = [b stringByAppendingPathComponent:exe];
+      EnsureExecutable(exePath);
+      [executables addObject:exePath];
     }
   }
   NSMutableArray<NSArray<NSString *> *> *levels = [NSMutableArray array];
