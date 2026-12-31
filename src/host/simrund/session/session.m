@@ -11,6 +11,7 @@
 #include <mach/notify.h>
 #include "protocol.h"
 #import "mirrorwindow.h"
+#import "statusbar.h"
 #import "inspector/layermirror.h"
 
 extern int posix_spawnattr_setspecialport_np(posix_spawnattr_t *, mach_port_t, int);
@@ -364,6 +365,11 @@ static NSString *SRPlainString(id s) {
 @implementation SRSession {
   SRMirrorWindow *_window;
   SRView *_view;
+  SRStatusBarView *_statusBarView;
+  SRStatusBarDeviceKind _baseStatusBarDevice;
+  BOOL _statusBarHidden;
+  NSInteger _statusBarStyle;
+  CGFloat _statusBarHeight;
   CALayer *_surfaceLayer;
   mach_port_t _port, _scriptPort;
   dispatch_source_t _portSource, _procSource;
@@ -423,6 +429,11 @@ static NSString *SRPlainString(id s) {
   [_view.layer addSublayer:_surfaceLayer];
   _view.surfaceLayer = _surfaceLayer;
   [_view layoutSurfaceLayer];
+  _baseStatusBarDevice = cornerRadius > 0 ? SRStatusBarDeviceModernPhone : SRStatusBarDeviceClassicPhone;
+  _statusBarView = [[SRStatusBarView alloc] initWithFrame:_view.bounds];
+  _statusBarView.layer.zPosition = 10;
+  [_view addSubview:_statusBarView];
+  [self updateStatusBar];
   [_window makeFirstResponder:_view];   // shown later, by -becomeReady
 
   mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &_port);
@@ -452,6 +463,35 @@ static SRCornerRadii RotateRadii(SRCornerRadii r, NSInteger orient) {
   _coverRadii = (SRCornerRadii){ tl, tr, br, bl };
   [self applyOrientationLayout];
 }
+- (void)configureStatusBarForDeviceFamily:(NSString *)family cornerRadius:(CGFloat)cornerRadius {
+  if ([family isEqualToString:@"Apple Watch"]) {
+    _baseStatusBarDevice = SRStatusBarDeviceNone;
+  } else if ([family isEqualToString:@"iPad"]) {
+    _baseStatusBarDevice = SRStatusBarDevicePad;
+  } else if (cornerRadius <= 0) {
+    _baseStatusBarDevice = SRStatusBarDeviceClassicPhone;
+  } else {
+    _baseStatusBarDevice = SRStatusBarDeviceModernPhone;
+  }
+  [self updateStatusBar];
+}
+- (SRStatusBarConfig)currentStatusBarConfig {
+  SRStatusBarDeviceKind kind = _baseStatusBarDevice;
+  if (_isFoldable) {
+    kind = _unfolded ? SRStatusBarDeviceDuoInner : SRStatusBarDeviceDuoCover;
+  }
+  return (SRStatusBarConfig){
+    .deviceKind = kind,
+    .orientation = _orientation,
+    .hidden = _statusBarHidden,
+    .style = _statusBarStyle,
+    .barHeight = _statusBarHeight,
+  };
+}
+- (void)updateStatusBar {
+  _statusBarView.screenPoints = [self orientedSize];
+  _statusBarView.config = [self currentStatusBarConfig];
+}
 - (void)configureInnerScreenSize:(NSSize)innerSize defaultOrientation:(NSInteger)defaultOrient
                         radiiTL:(CGFloat)tl tr:(CGFloat)tr br:(CGFloat)br bl:(CGFloat)bl {
   _isFoldable = innerSize.width > 0 && innerSize.height > 0;
@@ -476,6 +516,7 @@ static SRCornerRadii RotateRadii(SRCornerRadii r, NSInteger orient) {
   _window.cornerRadii = RotateRadii((_isFoldable && _unfolded) ? _innerRadii : _coverRadii, _orientation);
   _window.screenSize = shown;
   [_view layoutSurfaceLayer];
+  [self updateStatusBar];
 }
 - (void)setInitialPosture:(BOOL)unfolded orientation:(NSInteger)orientation {
   _unfolded = _isFoldable && unfolded;
@@ -979,6 +1020,29 @@ static SRCornerRadii RotateRadii(SRCornerRadii r, NSInteger orient) {
       }
     }
     if (img) {
+      SRStatusBarConfig sbCfg = [self currentStatusBarConfig];
+      if (SRStatusBarIsVisible(sbCfg)) {
+        size_t imgW = CGImageGetWidth(img), imgH = CGImageGetHeight(img);
+        CGContextRef comp = CGBitmapContextCreate(NULL, imgW, imgH, 8, imgW * 4, cs,
+                                                  kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
+        if (comp) {
+          CGContextDrawImage(comp, CGRectMake(0, 0, (CGFloat)imgW, (CGFloat)imgH), img);
+          NSSize screenPt = [self orientedSize];
+          CGFloat sx = screenPt.width > 0 ? (CGFloat)imgW / screenPt.width : sc;
+          CGFloat sy = screenPt.height > 0 ? (CGFloat)imgH / screenPt.height : sc;
+          CGContextSaveGState(comp);
+          CGContextTranslateCTM(comp, 0, (CGFloat)imgH);
+          CGContextScaleCTM(comp, sx, -sy);
+          SRStatusBarDraw(comp, screenPt, sbCfg);
+          CGContextRestoreGState(comp);
+          CGImageRef composited = CGBitmapContextCreateImage(comp);
+          CGContextRelease(comp);
+          if (composited) {
+            CGImageRelease(img);
+            img = composited;
+          }
+        }
+      }
       png = [NSMutableData data];
       CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png, CFSTR("public.png"), 1, NULL);
       CGImageDestinationAddImage(dst, img, NULL);
@@ -995,6 +1059,29 @@ static SRCornerRadii RotateRadii(SRCornerRadii r, NSInteger orient) {
   }
   CFRelease(s);
   return png;
+}
+
+- (void)flashScreenshot {
+  if (_headless || !_view.layer) {
+    return;
+  }
+  CALayer *flash = [CALayer layer];
+  flash.frame = _view.bounds;
+  flash.backgroundColor = NSColor.whiteColor.CGColor;
+  flash.opacity = 0;
+  flash.zPosition = 20;
+  [_view.layer addSublayer:flash];
+  [CATransaction begin];
+  [CATransaction setCompletionBlock:^{
+    [flash removeFromSuperlayer];
+  }];
+  CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+  anim.fromValue = @(0.65);
+  anim.toValue = @(0.0);
+  anim.duration = 0.22;
+  anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+  [flash addAnimation:anim forKey:@"flash"];
+  [CATransaction commit];
 }
 
 // ---------------------------------------------------------------- scripts (protocol.h SR_MSG_SCRIPT_*)
@@ -1226,6 +1313,7 @@ static SRCornerRadii RotateRadii(SRCornerRadii r, NSInteger orient) {
     sr_port_msg_t p;
     sr_frame_msg_t f;
     sr_text_state_msg_t t;
+    sr_status_bar_msg_t sb;
     char buf[1024];
   } m;
   while (mach_msg(&m.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof m, _port, 0, 0) == KERN_SUCCESS) {
@@ -1259,6 +1347,14 @@ static SRCornerRadii RotateRadii(SRCornerRadii r, NSInteger orient) {
           for (void (^o)(BOOL, NSRect) in [_textObservers copy]) {
             o(_textFocused, _caret);
           }
+        }
+        break;
+      case SR_MSG_STATUS_BAR:
+        if (m.h.msgh_size >= sizeof(sr_status_bar_msg_t)) {
+          _statusBarHidden = m.sb.hidden != 0;
+          _statusBarStyle = m.sb.style;
+          _statusBarHeight = m.sb.height;
+          [self updateStatusBar];
         }
         break;
       case SR_MSG_SCRIPT_HELLO:

@@ -3,7 +3,8 @@
 //   * arm64 iOS Mach-Os: fat files thinned to their arm64 slice; LC_BUILD_VERSION's platform made the simulator's (an
 //     old LC_VERSION_MIN_IPHONEOS replaced by an LC_BUILD_VERSION), or dyld_sim refuses to load them; a __RESTRICT
 //     segment renamed, or dyld would ignore DYLD_INSERT_LIBRARIES and SimRun's libraries with it; /usr/lib/libstdc++
-//     load commands rewritten to /usr/lib/libc++.1.dylib, since the iOS Simulator runtime no longer ships libstdc++
+//     load commands rewritten to /usr/lib/libc++.1.dylib (or /usr/lib/libc++abi.dylib / weak if already linked), since
+//     the iOS Simulator runtime no longer ships libstdc++
 //   * Info.plists: the platform keys say iphonesimulator
 //   * signatures: the device ones (and the provisioning profile) removed and everything signed again, ad hoc. An edited
 //     Mach-O no longer matches its signature, and the kernel kills a process that maps it. The entitlements go too: an
@@ -19,7 +20,7 @@
 #include <sys/xattr.h>
 
 // Part of the stamp: a change here converts every app again.
-static const int kConverterVersion = 3;
+static const int kConverterVersion = 4;
 
 static void EnsureExecutable(NSString *path) {
   struct stat st;
@@ -87,6 +88,9 @@ static BOOL ConvertMachO(NSString *path, NSString **error) {
   uint64_t firstSection = d.length;   // the load commands may grow up to here (the header padding)
   struct version_min_command *versionMin = NULL;
   BOOL buildVersion = NO;
+  BOOL hasLibcxx = NO;
+  BOOL hasLibcxxabi = NO;
+  BOOL hasLibstdcxx = NO;
   for (uint32_t i = 0, at = 0; i < mh->ncmds; i++) {
     struct load_command *c = (void *)(lcs + at);
     if (at + sizeof *c > mh->sizeofcmds || c->cmdsize < sizeof *c || at + c->cmdsize > mh->sizeofcmds) {
@@ -114,19 +118,20 @@ static BOOL ConvertMachO(NSString *path, NSString **error) {
       struct dylib_command *dl = (void *)c;
       uint32_t off = dl->dylib.name.offset;
       if (off >= sizeof *dl && off < c->cmdsize) {
-        char *name = (char *)c + off;
+        const char *name = (const char *)c + off;
         size_t maxLen = c->cmdsize - off;
-        size_t len = strnlen(name, maxLen);
-        static const char kLibcxx[] = "/usr/lib/libc++.1.dylib";
-        if (len < maxLen && sizeof kLibcxx <= maxLen &&
-            (!strcmp(name, "/usr/lib/libstdc++.6.dylib") ||
-             !strcmp(name, "/usr/lib/libstdc++.6.0.9.dylib") ||
-             !strcmp(name, "/usr/lib/libstdc++.dylib"))) {
-          memset(name, 0, maxLen);
-          memcpy(name, kLibcxx, sizeof kLibcxx - 1);
-          dl->dylib.compatibility_version = 0x00010000;
-          dl->dylib.current_version = 0x00010000;
-          changed = YES;
+        if (strnlen(name, maxLen) < maxLen) {
+          if (!strcmp(name, "/usr/lib/libc++.1.dylib")) {
+            hasLibcxx = YES;
+          }
+          else if (!strcmp(name, "/usr/lib/libc++abi.dylib")) {
+            hasLibcxxabi = YES;
+          }
+          else if (!strcmp(name, "/usr/lib/libstdc++.6.dylib") ||
+                   !strcmp(name, "/usr/lib/libstdc++.6.0.9.dylib") ||
+                   !strcmp(name, "/usr/lib/libstdc++.dylib")) {
+            hasLibstdcxx = YES;
+          }
         }
       }
     }
@@ -165,6 +170,45 @@ static BOOL ConvertMachO(NSString *path, NSString **error) {
     changed = YES;
   } else if (!buildVersion) {
     return YES;   // no platform: not something dyld checks
+  }
+  if (hasLibstdcxx) {
+    for (uint32_t i = 0, at = 0; i < mh->ncmds; i++) {
+      struct load_command *c = (void *)(lcs + at);
+      if (c->cmd == LC_LOAD_DYLIB || c->cmd == LC_LOAD_WEAK_DYLIB || c->cmd == LC_REEXPORT_DYLIB || c->cmd == LC_LOAD_UPWARD_DYLIB) {
+        struct dylib_command *dl = (void *)c;
+        uint32_t off = dl->dylib.name.offset;
+        if (off >= sizeof *dl && off < c->cmdsize) {
+          char *name = (char *)c + off;
+          size_t maxLen = c->cmdsize - off;
+          if (strnlen(name, maxLen) < maxLen &&
+              (!strcmp(name, "/usr/lib/libstdc++.6.dylib") ||
+               !strcmp(name, "/usr/lib/libstdc++.6.0.9.dylib") ||
+               !strcmp(name, "/usr/lib/libstdc++.dylib"))) {
+            const char *replacement = NULL;
+            if (!hasLibcxx) {
+              replacement = "/usr/lib/libc++.1.dylib";
+              hasLibcxx = YES;
+            }
+            else if (!hasLibcxxabi) {
+              replacement = "/usr/lib/libc++abi.dylib";
+              hasLibcxxabi = YES;
+            }
+            if (replacement && strlen(replacement) < maxLen) {
+              memset(name, 0, maxLen);
+              memcpy(name, replacement, strlen(replacement));
+              dl->dylib.compatibility_version = 0x00010000;
+              dl->dylib.current_version = 0x00010000;
+              changed = YES;
+            }
+            else if (c->cmd == LC_LOAD_DYLIB) {
+              c->cmd = LC_LOAD_WEAK_DYLIB;
+              changed = YES;
+            }
+          }
+        }
+      }
+      at += c->cmdsize;
+    }
   }
   if (!changed) {
     return YES;

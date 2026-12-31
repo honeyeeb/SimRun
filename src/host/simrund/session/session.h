@@ -31,6 +31,7 @@ typedef void (^SRSessionExitHandler)(SRSession *session, int waitStatus);
 // the app presents.
 - (instancetype)initWithTitle:(NSString *)title screenSize:(NSSize)screenSize cornerRadius:(CGFloat)cornerRadius;
 - (void)setCoverCornerRadiiTL:(CGFloat)tl tr:(CGFloat)tr br:(CGFloat)br bl:(CGFloat)bl;
+- (void)configureStatusBarForDeviceFamily:(NSString *)family cornerRadius:(CGFloat)cornerRadius;
 - (void)configureInnerScreenSize:(NSSize)innerSize defaultOrientation:(NSInteger)defaultOrient
                         radiiTL:(CGFloat)tl tr:(CGFloat)tr br:(CGFloat)br bl:(CGFloat)bl;
 - (void)setInitialPosture:(BOOL)unfolded orientation:(NSInteger)orientation;
@@ -51,6 +52,7 @@ typedef void (^SRSessionExitHandler)(SRSession *session, int waitStatus);
 - (void)showLog;
 // The app's screen as it last presented it, as PNG at its pixel size; nil before its first frame.
 - (NSData *)screenshotPNG;
+- (void)flashScreenshot;
 // Runs a JavaScript `source` in the app (the script module). `output` is called on a background queue with each console
 // line ("log"), with `snapshot` the screen as text once the script has ended and the UI has settled ("snapshot"), then
 // once more with the outcome: "result" (the script's value, possibly empty), "exception" (it threw) or "error" (the

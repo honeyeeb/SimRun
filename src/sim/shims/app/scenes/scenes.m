@@ -31,6 +31,7 @@
 #include <notify.h>
 #import "app.h"
 #include "scenes.h"
+#include "protocol.h"
 
 #define LOG(fmt, ...) fprintf(stderr, "[scenes] " fmt "\n", ##__VA_ARGS__)
 
@@ -61,6 +62,8 @@
 - (id)clientSettings;
 - (id)layers;
 - (uint32_t)contextID;
+- (BOOL)statusBarHidden;
+- (long long)statusBarStyle;
 @end
 // UIMutableApplicationSceneSettings / FBSMutableSceneSettings setters
 @protocol SRMutableSceneSettings
@@ -105,6 +108,9 @@
 static void SRSetIvar(id obj, const char *name, id value);
 static BOOL SRSetIvarIfPresent(id obj, const char *name, id value);
 static void SRWorkspaceAsync(dispatch_block_t block);
+static UIEdgeInsets gInsetsPortrait, gInsetsUpsideDown, gInsetsLandscape;
+static void SRLoadSafeArea(void);
+static void SRReportStatusBar(void);
 
 // ---------------------------------------------------------------- config
 static CGFloat gW = 402, gH = 874, gScale = 3;
@@ -154,6 +160,7 @@ __attribute__((visibility("default"))) void SRScenesSetDisplayCallback(SRScenesD
 static void SRNotifyDisplay(int posture, long orient) {
   gPosture = posture;
   gCurrentOrient = orient;
+  SRReportStatusBar();
   if (gDisplayCB) {
     gDisplayCB(posture, orient, gDisplayCtx);
   }
@@ -186,6 +193,39 @@ static void SRReportLayers(void) {
   }
 }
 
+static void SRReportStatusBar(void) {
+  mach_port_t host = SRSessionPort();
+  if (!host || !gScenesClient || !gIdentity) {
+    return;
+  }
+  id scene = [gScenesClient sceneWithIdentity:gIdentity];
+  id cs = [scene clientSettings];
+  BOOL hidden = [cs respondsToSelector:@selector(statusBarHidden)] &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(cs, @selector(statusBarHidden));
+  long long style = [cs respondsToSelector:@selector(statusBarStyle)]
+                        ? ((long long (*)(id, SEL))objc_msgSend)(cs, @selector(statusBarStyle))
+                        : 0;
+  SRLoadSafeArea();
+  float height = (float)(gPosture ? 24 : gInsetsPortrait.top);
+  static BOOL sent = NO;
+  static BOOL lastHidden = NO;
+  static long long lastStyle = 0;
+  static float lastHeight = 0;
+  if (sent && hidden == lastHidden && style == lastStyle && fabsf(height - lastHeight) < 0.01f) {
+    return;
+  }
+  sent = YES;
+  lastHidden = hidden;
+  lastStyle = style;
+  lastHeight = height;
+  sr_status_bar_msg_t m = { .hidden = hidden ? 1u : 0u, .style = (int32_t)style, .height = height };
+  m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+  m.h.msgh_size = sizeof m;
+  m.h.msgh_remote_port = host;
+  m.h.msgh_id = SR_MSG_STATUS_BAR;
+  mach_msg(&m.h, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof m, 0, MACH_PORT_NULL, 100, MACH_PORT_NULL);
+}
+
 @interface SRFakeHost : NSObject
 @end
 @implementation SRFakeHost
@@ -197,6 +237,7 @@ static void SRReportLayers(void) {
     LOG("host <- sceneID:%s didUpdateClientSettingsWithDiff: %s", [[sid description] UTF8String], [[diff description] UTF8String]);
   }
   SRReportLayers();
+  SRReportStatusBar();
   if (c) {
     c(nil);
   }
@@ -286,7 +327,6 @@ static void SRReportLayers(void) {
 // The safe area in each orientation, as SpringBoard would give it: UIKit's default display edge info for this device
 // (from MobileGestalt, i.e. the device type's capabilities.plist: status bar under the sensor housing, home indicator).
 // Without it (a home-button iPhone or an iPad, or a device this UIKit has no data for), from the kind of device.
-static UIEdgeInsets gInsetsPortrait, gInsetsUpsideDown, gInsetsLandscape;
 static void SRLoadSafeArea(void) {
   static dispatch_once_t once;
   dispatch_once(&once, ^{

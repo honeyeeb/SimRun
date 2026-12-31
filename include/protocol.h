@@ -13,7 +13,7 @@
 #define SR_PORT_SLOT_HOST 0
 enum { SR_MSG_HELLO = 0x5352000, SR_MSG_SURFACE, SR_MSG_FRAME, SR_MSG_INPUT, SR_MSG_FRAME_ACK,
        SR_MSG_SCRIPT_HELLO, SR_MSG_SCRIPT_EVAL, SR_MSG_SCRIPT_OUTPUT, SR_MSG_INSPECT_START, SR_MSG_INSPECT_BATCH,
-       SR_MSG_INSPECT_EDIT, SR_MSG_TEXT, SR_MSG_TEXT_STATE };
+       SR_MSG_INSPECT_EDIT, SR_MSG_TEXT, SR_MSG_TEXT_STATE, SR_MSG_STATUS_BAR };
 typedef struct {
   mach_msg_header_t h;
   mach_msg_body_t b;
@@ -107,6 +107,15 @@ typedef struct {
   uint32_t focused;
   float x, y, width, height;
 } sr_text_state_msg_t;
+// Status bar state (app -> host, SR_MSG_STATUS_BAR to the host port), sent when scene client settings or posture
+// change: whether the app hides the status bar, its UIStatusBarStyle (0 default, 1 lightContent, 3 darkContent),
+// and the portrait status bar height in points.
+typedef struct {
+  mach_msg_header_t h;
+  uint32_t hidden;
+  int32_t style;
+  float height;
+} sr_status_bar_msg_t;
 
 // Scripts (the script module, scripting.md). The app sends SR_MSG_SCRIPT_HELLO (an sr_port_msg_t; w, h_px, scale unused)
 // with its script port when it starts. The host runs a script with SR_MSG_SCRIPT_EVAL to that port: the source as

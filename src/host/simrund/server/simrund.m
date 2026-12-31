@@ -331,6 +331,7 @@ static BOOL SameProfile(NSString *a, NSString *b) {
   NSMenuItem *layers = [appCmds addItemWithTitle:@"Show Layers" action:@selector(showFrontAppLayers:) keyEquivalent:@"i"];   // ⌥⌘I
   layers.target = self;
   layers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+  [appCmds addItemWithTitle:@"Save Screenshot" action:@selector(saveFrontAppScreenshot:) keyEquivalent:@"s"].target = self;
   [appCmds addItem:NSMenuItem.separatorItem];
   unichar leftArrow = NSLeftArrowFunctionKey, rightArrow = NSRightArrowFunctionKey;
   NSMenuItem *rotLeft = [appCmds addItemWithTitle:@"Rotate Left" action:@selector(rotateFrontAppLeft:)
@@ -393,7 +394,8 @@ static BOOL SameProfile(NSString *a, NSString *b) {
   if (a == @selector(relaunchFrontAppWith:)) {
     return r.appPath != nil;
   }
-  if (a == @selector(quitFrontApp:) || a == @selector(showFrontAppLog:) || a == @selector(showFrontAppLayers:)) {
+  if (a == @selector(quitFrontApp:) || a == @selector(showFrontAppLog:) || a == @selector(showFrontAppLayers:) ||
+      a == @selector(saveFrontAppScreenshot:)) {
     return r != nil;
   }
   if (a == @selector(rotateFrontAppLeft:) || a == @selector(rotateFrontAppRight:)) {
@@ -475,6 +477,41 @@ static BOOL SameProfile(NSString *a, NSString *b) {
   if (session) {
     [SRLayerWindow showForSession:session];
   }
+}
+- (void)saveFrontAppScreenshot:(id)s {
+  SRRequest *r = [self frontRequest];
+  NSData *png = [r.session screenshotPNG];
+  if (!png) {
+    NSBeep();
+    return;
+  }
+  [r.session flashScreenshot];
+  NSString *desktop = NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES).firstObject;
+  if (!desktop.length) {
+    desktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+  }
+  NSString *rawTitle = r.session.title.length ? r.session.title : @"SimRun";
+  NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/:\\"];
+  NSString *safeTitle = [[rawTitle componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"-"];
+  static NSDateFormatter *fmt;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    fmt = [NSDateFormatter new];
+    fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    fmt.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
+  });
+  NSString *base = [NSString stringWithFormat:@"SimRun %@ %@", safeTitle, [fmt stringFromDate:NSDate.date]];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *path = [desktop stringByAppendingPathComponent:[base stringByAppendingPathExtension:@"png"]];
+    for (int i = 2; [fm fileExistsAtPath:path]; i++) {
+      path = [desktop stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ (%d).png", base, i]];
+    }
+    NSError *err = nil;
+    if (![png writeToFile:path options:NSDataWritingAtomic error:&err]) {
+      LOG(@"screenshot save failed (%@): %@", path, err.localizedDescription);
+    }
+  });
 }
 - (void)rotateFrontAppLeft:(id)s {
   [[self frontRequest].session rotateLeft];
@@ -1265,6 +1302,7 @@ static BOOL InitialUnfolded(NSArray<NSString *> *env) {
   SRSession *s = [[SRSession alloc] initWithTitle:title screenSize:ScreenSize(vars)
                                      cornerRadius:SRDeviceCornerRadius(vars[@"SIMULATOR_CAPABILITIES"])];
   if (r.device) {
+    [s configureStatusBarForDeviceFamily:r.device.family cornerRadius:r.device.cornerRadius];
     [s setCoverCornerRadiiTL:r.device.cornerRadiusUL tr:r.device.cornerRadiusUR
                           br:r.device.cornerRadiusLR bl:r.device.cornerRadiusLL];
     if (r.device.hasInnerScreen) {
